@@ -34,7 +34,7 @@ The dough locks once sauce or toppings go on it.
 | Bake | `scripts/Pizza/Pizza.cs` | One 0→1 value drives oven spring (rim puffs), browning, leopard spots, cheese melt, pepperoni cupping and an oven glow. |
 
 Everything uses real-world units (meters, kg). The tuning knobs are `[Export]`ed
-on each node; the most useful ones are `HandRate`, `PinRate`, `ElasticReturn`,
+on each node; the most useful ones are `HandRate`, `PinStrength`, `ElasticReturn`,
 `GlutenRelax` and `PressureSpread`.
 
 ## Art
