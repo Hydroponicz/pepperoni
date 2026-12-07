@@ -470,7 +470,7 @@ public partial class DoughSim : Node3D
         for (int t = 0; t < _vol.Length; t++)
         {
             float a = Mathf.Max(Area(t), 1e-6f);
-            float th = Mathf.Clamp(_vol[t] / a, MinThicknessCm * 0.5f, MaxThicknessCm * 1.5f);
+            float th = Mathf.Clamp(_vol[t] / a, MinThicknessCm * 0.5f, 25f); // no low cap here: an untouched ball is ~6 cm tall
             for (int k = 0; k < 3; k++)
             {
                 int v = _tri[t * 3 + k];
