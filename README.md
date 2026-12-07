@@ -6,22 +6,48 @@ Open the folder in the Godot 4.7.2 **.NET** editor, press **Build** (hammer icon
 then run. The kitchen is built in code (`scripts/Main.cs`), so `scenes/Main.tscn`
 is just a root node.
 
-## Controls
+## How to play
 
-Use the toolbar at the bottom of the screen (or keys 1–5). The line above it
-always tells you what the current tool does.
+You run a little slice shop. The tabs at the top are your stations:
+
+1. **Shop**: order ingredients. Deliveries arrive 30 game minutes later.
+2. **Dough**: pick how much water (58–75%), mix, then **knead** by dragging the
+   dough around in circles, and divide it into 4 balls.
+3. **Proofing**: balls rise for about 2 game hours. Take one out when it says
+   *Ready!* Underproofed dough is springy; overproofed dough is slack and tears.
+4. **Pizza**: shape, sauce, cheese, toppings and bake (as before). Everything you use
+   comes out of your pantry. Then **Slice & sell** grades the pizza and puts 8 slices
+   in the display case. The pizza's toppings decide the slice type (Pepperoni, Veggie,
+   Supreme, Margherita...).
+5. **Counter**: press **Open shop**. Customers come in (busier at lunch and dinner, and
+   as your rating grows), ask for slices and pay the menu price plus a tip for quality
+   and freshness.
+
+The shop closes at 20:00 and the day ends at 21:00 with a summary. Dough on the shelf
+keeps overnight. One real second is one game minute; the Speed button goes up to 4x.
+
+### Pizza board controls
 
 | Tool | Left mouse | Right mouse |
 |---|---|---|
-| Dough | hold on the ball to press it flat | drag across the dough = rolling pin (faster, longer strokes roll more) |
+| Shape | hold on the ball to press it flat | drag across the dough = rolling pin |
 | Sauce | hold still to pour, move in a spiral to spread | pour |
 | Cheese | hold to sprinkle | |
 | Toppings (pick one in the row above) | drop; hold to keep dropping, flick to toss | remove a topping |
 | Bake | into the oven | |
 
-New pizza button (or R) · wheel = zoom · middle-drag = orbit · Q/E = previous/next topping
-
+Keys 1–5 switch tools · B bakes · wheel = zoom · middle-drag = orbit · Q/E = previous/next topping.
 The dough locks once sauce or toppings go on it.
+
+## Code map
+
+| Area | Files |
+|---|---|
+| Game state, pantry, clock, days | `scripts/Game/GameState.cs`, `scripts/Game/Catalog.cs` |
+| Customers | `scripts/Game/CustomerManager.cs` |
+| Pizza grading and slice type | `scripts/Game/PizzaGrader.cs` |
+| Screens and popups | `scripts/UI/GameUi.cs`, `scripts/UI/CozyUi.cs` |
+| Pizza board tools | `scripts/KitchenController.cs` |
 
 ## How the physics works (and why it feels good)
 

@@ -1,16 +1,18 @@
 using Godot;
+using System;
 using System.Collections.Generic;
 
 namespace Pepperoni;
 
 /// <summary>
 /// Mouse-driven tools plus the on-screen toolbar.
-///   Dough    LMB: press the ball flat with your hands   RMB drag: rolling pin
+///   Shape    LMB: press the ball flat with your hands   RMB drag: rolling pin
 ///   Sauce    LMB: hold still to pour, move to spread (spiral outwards!)
 ///   Cheese   LMB: sprinkle
 ///   Toppings LMB: drop (flick to toss)   RMB: remove   (pick in the toolbar, or Q/E)
 ///   Bake     LMB: into the oven
-/// Keys 1-5 also switch tools, B bakes, R = new pizza, wheel zooms, middle-drag orbits.
+/// Keys 1-5 also switch tools, B bakes, wheel zooms, middle-drag orbits.
+/// Everything you put on a pizza comes out of the pantry (GameState).
 /// Clicks on the toolbar never reach the kitchen.
 /// </summary>
 public partial class KitchenController : Node3D
@@ -21,6 +23,11 @@ public partial class KitchenController : Node3D
     public Pizza Pizza { get; set; }
     public Label Hud { get; set; }
     public ToppingDefinition[] Toppings { get; set; }
+    public GameState Game { get; set; }
+    /// <summary>True while the Pizza station is on screen (no panel or popup in front).</summary>
+    public bool Active { get; set; } = true;
+    public Action<Station> OpenStation { get; set; }
+    public event Action<PizzaReport> SlicedPizza;
 
     [ExportGroup("Hands")]
     [Export] public float HandRadius = 0.04f;
@@ -52,8 +59,9 @@ public partial class KitchenController : Node3D
     // UI
     private readonly Dictionary<Tool, Button> _toolButtons = new();
     private readonly List<Button> _toppingButtons = new();
-    private HBoxContainer _toppingRow;
+    private HBoxContainer _toppingRow, _toolRow, _bakedRow, _emptyRow;
     private Label _hint;
+    private float _outOfStockCooldown;
 
     private bool Lmb => _worldLmb && Input.IsMouseButtonPressed(MouseButton.Left);
     private bool Rmb => _worldRmb && Input.IsMouseButtonPressed(MouseButton.Right);
@@ -110,6 +118,7 @@ public partial class KitchenController : Node3D
     {
         if (e is InputEventKey { Pressed: true, Echo: false } k)
         {
+            if (!Active) return;
             switch (k.Keycode)
             {
                 case Key.Key1: SetTool(Tool.Dough); break;
@@ -120,7 +129,6 @@ public partial class KitchenController : Node3D
                 case Key.Q: SelectTopping((_toppingIndex + Toppings.Length - 1) % Toppings.Length); break;
                 case Key.E: SelectTopping((_toppingIndex + 1) % Toppings.Length); break;
                 case Key.B: Pizza.StartBake(); break;
-                case Key.R: NewPizza(); break;
             }
         }
         else if (e is InputEventMouseButton { Pressed: true } mb)
@@ -153,7 +161,6 @@ public partial class KitchenController : Node3D
     {
         _tool = tool;
         foreach (var (t, b) in _toolButtons) b.SetPressedNoSignal(t == tool);
-        _toppingRow.Visible = tool == Tool.Toppings;
     }
 
     private void SelectTopping(int index)
@@ -163,10 +170,30 @@ public partial class KitchenController : Node3D
         SetTool(Tool.Toppings);
     }
 
-    private void NewPizza()
+    private void BinPizza()
     {
-        Pizza.ResetPizza();
+        if (!Pizza.HasDough || Pizza.IsBaking) return;
+        Pizza.ClearBoard();
+        Game.Say("Into the compost it goes. Grab another dough ball from Proofing.");
         SetTool(Tool.Dough);
+    }
+
+    private void SliceAndSell()
+    {
+        if (!Pizza.HasDough || Pizza.Bake < 1f) return;
+        var report = PizzaGrader.Grade(Pizza, Pizza.CurrentBall, Game.Catalog);
+        Game.AddSlices(report.Kind, report.Quality, Recipe.SlicesPerPizza);
+        Pizza.ClearBoard();
+        SetTool(Tool.Dough);
+        SlicedPizza?.Invoke(report);
+    }
+
+    // Tells the player once in a while (not every frame) that something ran out.
+    private void OutOfStock(string what)
+    {
+        if (_outOfStockCooldown > 0f) return;
+        _outOfStockCooldown = 3f;
+        Game.Say($"Out of {what}! Order more in the Shop.");
     }
 
     // ------------------------------------------------------------------
@@ -186,7 +213,8 @@ public partial class KitchenController : Node3D
         _lmbWas = lmb;
         _rmbWas = rmb;
         _pinSpeed = 0f;
-        if (Pizza.IsBaking) return;
+        _outOfStockCooldown -= dt;
+        if (!Active || !Pizza.HasDough || Pizza.IsBaking || Pizza.Bake >= 1f) return;
 
         switch (_tool)
         {
@@ -212,17 +240,20 @@ public partial class KitchenController : Node3D
                 {
                     // Like a real ladle: hold still to pour a puddle, then move to spread it.
                     float still = 1f - Mathf.Clamp(speed / LadlePourSpeed, 0f, 1f);
-                    if (still > 0f) Pizza.Sauce.Pour(_cursor, LadleRadius * 0.75f, dt * still);
+                    if (still > 0f) PourSauce(dt * still);
                     Pizza.Sauce.Spread(_cursor, move, LadleRadius, dt);
                 }
-                if (rmb) Pizza.Sauce.Pour(_cursor, LadleRadius * 0.75f, dt);
+                if (rmb) PourSauce(dt);
                 break;
 
             case Tool.Cheese:
                 if (lmb)
                 {
                     Pizza.EnsureLocked();
-                    Pizza.Cheese.Shake(_cursor, CheeseRadius, dt);
+                    int budget = Mathf.FloorToInt(Game.Have(Catalog.Cheese) / Recipe.CheeseGramsPerShred);
+                    if (budget <= 0) OutOfStock("mozzarella");
+                    int shreds = Pizza.Cheese.Shake(_cursor, CheeseRadius, dt, budget);
+                    Game.Use(Catalog.Cheese, shreds * Recipe.CheeseGramsPerShred);
                 }
                 break;
 
@@ -246,9 +277,18 @@ public partial class KitchenController : Node3D
         }
     }
 
+    private void PourSauce(float dt)
+    {
+        float have = Game.Have(Catalog.Sauce);
+        if (have <= 0f) { OutOfStock("tomato sauce"); return; }
+        Game.Use(Catalog.Sauce, Pizza.Sauce.Pour(_cursor, LadleRadius * 0.75f, dt, have));
+    }
+
     private void DropTopping(Vector2 handVelocity)
     {
         var def = Toppings[_toppingIndex];
+        if (Game.Have(def.DisplayName) < 1f) { OutOfStock(def.DisplayName); return; }
+        Game.Use(def.DisplayName, 1f);
         var t = ToppingFactory.Create(def, Pizza, _rng);
         float yaw = _rng.Randf() * Mathf.Tau;
         var basis = new Basis(Vector3.Up, yaw) * new Basis(Vector3.Right, _rng.RandfRange(-0.4f, 0.4f));
@@ -312,9 +352,10 @@ public partial class KitchenController : Node3D
         _ring.GlobalTransform = new Transform3D(Basis.FromScale(new Vector3(radius * press, radius * 0.4f, radius * press)),
             Pizza.ToGlobal(new Vector3(_smoothedCursor.X, y, _smoothedCursor.Y)));
 
-        bool pinVisible = _tool == Tool.Dough && rmb && !Pizza.Dough.Locked;
+        bool working = Active && Pizza.HasDough && Pizza.Bake < 1f && !Pizza.IsBaking;
+        bool pinVisible = working && _tool == Tool.Dough && rmb && !Pizza.Dough.Locked;
         _pin.Visible = pinVisible;
-        _ring.Visible = !pinVisible;
+        _ring.Visible = working && !pinVisible;
         if (pinVisible)
         {
             var axis = new Vector3(-_rollDir.Y, 0f, _rollDir.X);
@@ -332,17 +373,25 @@ public partial class KitchenController : Node3D
         }
         else _pinY = PinGap;
 
+        _hint.Visible = Active;
         _hint.Text = HintText();
-        if (Hud != null) Hud.Text = Pizza.Describe();
+        _toolRow.Visible = working;
+        _toppingRow.Visible = working && _tool == Tool.Toppings;
+        _bakedRow.Visible = Active && Pizza.HasDough && Pizza.Bake >= 1f && !Pizza.IsBaking;
+        _emptyRow.Visible = Active && !Pizza.HasDough;
+        for (int i = 0; i < _toppingButtons.Count; i++)
+            _toppingButtons[i].Text = $"{Toppings[i].DisplayName} ({Game.Have(Toppings[i].DisplayName):0})";
+        if (Hud != null) Hud.Text = Active && Pizza.HasDough ? Pizza.Describe() : "";
     }
 
     private string HintText()
     {
+        if (!Pizza.HasDough) return "The board is empty. Take a ready dough ball from the Proofing shelf.";
         if (Pizza.IsBaking) return "Baking...";
-        if (Pizza.Bake >= 1f) return "Ta-da! A fresh pizza.  Click  New pizza  to make another.";
+        if (Pizza.Bake >= 1f) return "Ta-da! Slice it up and put it in the display case.";
         return _tool switch
         {
-            Tool.Dough when Pizza.Dough.Locked => "The dough is set now that it has sauce or toppings.  New pizza  starts over.",
+            Tool.Dough when Pizza.Dough.Locked => "The dough is set now that it has sauce or toppings.",
             Tool.Dough => "LEFT-click and hold on the ball to press it flat.   RIGHT-drag across it to use the rolling pin.\nHappy with the shape? Click  Sauce.",
             Tool.Sauce => "LEFT-click and hold still to pour sauce, then move in a spiral to spread it.\nLeave a little crust bare at the edge.",
             Tool.Cheese => "LEFT-click and hold to sprinkle cheese.",
@@ -378,6 +427,18 @@ public partial class KitchenController : Node3D
         _hint.AddThemeConstantOverride("outline_size", 8);
         column.AddChild(_hint);
 
+        _emptyRow = Row();
+        column.AddChild(_emptyRow);
+        var goProof = CozyUi.Button("Go to Proofing", CozyUi.Crust, 52, minWidth: 220);
+        goProof.Pressed += () => OpenStation?.Invoke(Station.Proofing);
+        _emptyRow.AddChild(goProof);
+
+        _bakedRow = Row();
+        column.AddChild(_bakedRow);
+        var sell = CozyUi.Button($"Slice & sell ({Recipe.SlicesPerPizza} slices)", CozyUi.Basil, 56, minWidth: 300);
+        sell.Pressed += SliceAndSell;
+        _bakedRow.AddChild(sell);
+
         _toppingRow = Row();
         column.AddChild(_toppingRow);
         var toppingGroup = new ButtonGroup();
@@ -392,20 +453,20 @@ public partial class KitchenController : Node3D
         }
         _toppingButtons[0].SetPressedNoSignal(true);
 
-        var toolRow = Row();
+        var toolRow = _toolRow = Row();
         column.AddChild(toolRow);
         var toolGroup = new ButtonGroup();
-        AddToolButton(toolRow, toolGroup, Tool.Dough, "1  Dough", new Color(0.80f, 0.66f, 0.46f));
+        AddToolButton(toolRow, toolGroup, Tool.Dough, "1  Shape", new Color(0.80f, 0.66f, 0.46f));
         AddToolButton(toolRow, toolGroup, Tool.Sauce, "2  Sauce", new Color(0.74f, 0.24f, 0.16f));
         AddToolButton(toolRow, toolGroup, Tool.Cheese, "3  Cheese", new Color(0.86f, 0.70f, 0.30f));
         AddToolButton(toolRow, toolGroup, Tool.Toppings, "4  Toppings", new Color(0.38f, 0.55f, 0.34f));
         AddToolButton(toolRow, toolGroup, Tool.Bake, "5  Bake", new Color(0.82f, 0.45f, 0.22f));
         var spacer = new Control { CustomMinimumSize = new Vector2(24, 0), MouseFilter = Control.MouseFilterEnum.Ignore };
         toolRow.AddChild(spacer);
-        var reset = CozyButton("New pizza", new Color(0.45f, 0.36f, 0.42f), 52);
-        reset.ToggleMode = false;
-        reset.Pressed += NewPizza;
-        toolRow.AddChild(reset);
+        var bin = CozyButton("Bin it", new Color(0.45f, 0.36f, 0.42f), 52);
+        bin.ToggleMode = false;
+        bin.Pressed += BinPizza;
+        toolRow.AddChild(bin);
     }
 
     private static HBoxContainer Row()
@@ -424,37 +485,6 @@ public partial class KitchenController : Node3D
         row.AddChild(b);
     }
 
-    private static Button CozyButton(string text, Color color, int height)
-    {
-        var b = new Button
-        {
-            Text = text,
-            ToggleMode = true,
-            FocusMode = Control.FocusModeEnum.None, // keyboard shortcuts keep working
-            CustomMinimumSize = new Vector2(height > 45 ? 140 : 110, height),
-            MouseDefaultCursorShape = Control.CursorShape.PointingHand,
-        };
-        var cream = new Color(1f, 0.95f, 0.86f);
-        var dark = new Color(0.24f, 0.15f, 0.11f);
-        b.AddThemeStyleboxOverride("normal", Box(cream, color.Darkened(0.2f), 3));
-        b.AddThemeStyleboxOverride("hover", Box(cream.Lerp(color, 0.25f), color.Darkened(0.2f), 3));
-        b.AddThemeStyleboxOverride("pressed", Box(color, color.Darkened(0.45f), 4));
-        b.AddThemeStyleboxOverride("hover_pressed", Box(color.Lightened(0.08f), color.Darkened(0.45f), 4));
-        b.AddThemeStyleboxOverride("focus", new StyleBoxEmpty());
-        b.AddThemeColorOverride("font_color", dark);
-        b.AddThemeColorOverride("font_hover_color", dark);
-        b.AddThemeColorOverride("font_pressed_color", cream);
-        b.AddThemeColorOverride("font_hover_pressed_color", cream);
-        b.AddThemeFontSizeOverride("font_size", height > 45 ? 19 : 16);
-        return b;
-    }
-
-    private static StyleBoxFlat Box(Color bg, Color border, int borderWidth)
-    {
-        var s = new StyleBoxFlat { BgColor = bg, BorderColor = border, ShadowColor = new Color(0f, 0f, 0f, 0.25f), ShadowSize = 4 };
-        s.SetBorderWidthAll(borderWidth);
-        s.SetCornerRadiusAll(16);
-        s.SetContentMarginAll(10);
-        return s;
-    }
+    private static Button CozyButton(string text, Color color, int height) =>
+        CozyUi.Button(text, color, height, toggle: true);
 }

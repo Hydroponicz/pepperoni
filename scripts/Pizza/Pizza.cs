@@ -24,6 +24,8 @@ public partial class Pizza : Node3D
     public Shader ToppingShader { get; private set; }
     public float Bake { get; private set; }
     public bool IsBaking { get; private set; }
+    public bool HasDough { get; private set; }
+    public DoughBall CurrentBall { get; private set; }
 
     private OmniLight3D _ovenGlow;
 
@@ -56,6 +58,18 @@ public partial class Pizza : Node3D
             OmniRange = 1.2f,
         };
         AddChild(_ovenGlow);
+        Visible = false; // the board starts empty: take a dough ball from the proofing shelf
+    }
+
+    /// <summary>Put a fresh dough ball on the board.</summary>
+    public void LoadDough(DoughBall ball)
+    {
+        ClearBoard();
+        CurrentBall = ball;
+        Dough.ApplyCharacter(ball.Hydration, ball.Knead, ball.Proof);
+        Dough.ResetDough();
+        HasDough = true;
+        Visible = true;
     }
 
     /// <summary>Top of the pizza (dough + sauce + cheese) at a local XZ point, meters.</summary>
@@ -84,7 +98,7 @@ public partial class Pizza : Node3D
 
     public void StartBake()
     {
-        if (IsBaking || Bake >= 1f) return;
+        if (!HasDough || IsBaking || Bake >= 1f) return;
         EnsureLocked();
         IsBaking = true;
         var tw = CreateTween();
@@ -108,16 +122,19 @@ public partial class Pizza : Node3D
         _ovenGlow.LightEnergy = 2.5f * Mathf.Sin(Mathf.Pi * bake);
     }
 
-    public void ResetPizza()
+    /// <summary>Empty the board (after slicing, or binning a pizza).</summary>
+    public void ClearBoard()
     {
         if (IsBaking) return;
         foreach (Node n in ToppingsRoot.GetChildren()) n.QueueFree();
         Cheese.Clear();
         Sauce.Clear();
-        Dough.ResetDough();
         Bake = 0f;
         DoughMaterial.SetShaderParameter("bake", 0f);
         _ovenGlow.LightEnergy = 0f;
+        HasDough = false;
+        CurrentBall = null;
+        Visible = false;
     }
 
     public string Describe()

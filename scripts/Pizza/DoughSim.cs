@@ -213,6 +213,44 @@ public partial class DoughSim : Node3D
         }
     }
 
+    /// <summary>1 = perfect circle, lower = oval or lumpy.</summary>
+    public float Roundness
+    {
+        get
+        {
+            Vector2 centroid = Vector2.Zero;
+            foreach (int v in _loop) centroid += _p[v];
+            centroid /= _loop.Length;
+            float mean = 0f, sq = 0f;
+            foreach (int v in _loop) { float r = (_p[v] - centroid).Length(); mean += r; sq += r * r; }
+            mean /= _loop.Length;
+            float std = Mathf.Sqrt(Mathf.Max(sq / _loop.Length - mean * mean, 0f));
+            return Mathf.Clamp(1f - std / Mathf.Max(mean, 1e-3f) * 5f, 0f, 1f);
+        }
+    }
+
+    /// <summary>
+    /// Sets how this dough ball handles, from how it was made:
+    /// hydration (wetter = softer, stretchier, puffier crust), kneading (less = weak, tears
+    /// sooner) and proofing (under = springy and fights back; over = slack, tears, flat crust).
+    /// </summary>
+    public void ApplyCharacter(float hydration, float knead, float proof)
+    {
+        _defaults ??= (ElasticReturn, SlumpRate, MinThicknessCm, OvenSpringRim, OvenSpringCenter);
+        var (elastic, slump, minT, rim, center) = _defaults.Value;
+        float wet = Mathf.Clamp((hydration - 0.58f) / 0.17f, 0f, 1f);
+        float under = Mathf.Clamp((0.75f - proof) / 0.75f, 0f, 1f);
+        float over = Mathf.Clamp((proof - 1.5f) / 1.0f, 0f, 1f);
+        ElasticReturn = elastic * Mathf.Lerp(1.3f, 0.8f, wet) * (1f + 1.5f * under) * (1f - 0.5f * over);
+        SlumpRate = slump * Mathf.Lerp(0.7f, 1.6f, wet) * (1f + over);
+        MinThicknessCm = minT + (1f - Mathf.Clamp(knead, 0f, 1f)) * 0.25f + over * 0.1f;
+        float spring = Mathf.Lerp(0.8f, 1.3f, wet) * (1f - 0.4f * under) * (1f - 0.5f * over);
+        OvenSpringRim = rim * spring;
+        OvenSpringCenter = center * spring;
+    }
+
+    private (float, float, float, float, float)? _defaults;
+
     /// <summary>Average thickness of the middle (non-crust) part, in mm.</summary>
     public float CenterThicknessMm
     {

@@ -85,15 +85,26 @@ public partial class SauceLayer : Node
             }
     }
 
-    public void Pour(Vector2 centerM, float radiusM, float dt)
+    /// <summary>Pours up to <paramref name="maxMl"/> millilitres; returns how much went on the dough.</summary>
+    public float Pour(Vector2 centerM, float radiusM, float dt, float maxMl = float.MaxValue)
     {
         float sigma = radiusM * 0.5f;
+        float cellMl = Grid.CellSize * Grid.CellSize * 1000f; // 1 mm over 1 m² = 1 L
+        // Measure first so we never pour more than the pantry has.
+        float wantMm = 0f;
+        ForCells(centerM, radiusM, (i, d) =>
+        {
+            if (_mask[i]) wantMm += PourRateMm * dt * Mathf.Exp(-d * d / (2f * sigma * sigma));
+        });
+        if (wantMm <= 0f || maxMl <= 0f) return 0f;
+        float scale = Mathf.Min(1f, maxMl / (wantMm * cellMl));
         ForCells(centerM, radiusM, (i, d) =>
         {
             if (!_mask[i]) return;
-            Amount[i] += PourRateMm * dt * Mathf.Exp(-d * d / (2f * sigma * sigma));
+            Amount[i] += PourRateMm * dt * scale * Mathf.Exp(-d * d / (2f * sigma * sigma));
         });
         _dirty = true;
+        return wantMm * scale * cellMl;
     }
 
     /// <summary>Ladle at <paramref name="centerM"/> that moved by <paramref name="moveM"/> since last tick.</summary>

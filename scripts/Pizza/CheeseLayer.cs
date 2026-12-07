@@ -70,12 +70,15 @@ public partial class CheeseLayer : Node3D
         Array.Clear(Pile);
     }
 
-    public void Shake(Vector2 centerM, float radiusM, float dt)
+    /// <summary>Sprinkles up to <paramref name="maxShreds"/> shreds; returns how many fell.</summary>
+    public int Shake(Vector2 centerM, float radiusM, float dt, int maxShreds = int.MaxValue)
     {
         _spawnAcc += ShredsPerSecond * dt;
-        while (_spawnAcc >= 1f && _count < MaxShreds)
+        int spawned = 0;
+        while (_spawnAcc >= 1f && _count < MaxShreds && spawned < maxShreds)
         {
             _spawnAcc -= 1f;
+            spawned++;
             float ang = _rng.Randf() * Mathf.Tau, r = Mathf.Sqrt(_rng.Randf()) * radiusM;
             Vector3 axis = new Vector3(_rng.Randfn(), _rng.Randfn(), _rng.Randfn()).Normalized();
             _s[_count++] = new Shred
@@ -89,6 +92,7 @@ public partial class CheeseLayer : Node3D
         }
         if (_spawnAcc > 1f) _spawnAcc = 1f;
         _mm.VisibleInstanceCount = _count;
+        return spawned;
     }
 
     public override void _PhysicsProcess(double delta)

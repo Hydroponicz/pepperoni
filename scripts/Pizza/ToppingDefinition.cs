@@ -33,6 +33,12 @@ public partial class ToppingDefinition : Resource
     [Export(PropertyHint.Range, "0,1")] public float DryGrip = 0.3f; // how sticky bare dough is (sauce = 1)
     [Export] public float Flatten = 25f;    // how eagerly it rolls over to lie flat
 
+    [ExportGroup("Shop")]
+    [Export] public float PackSize = 40f;    // pieces per pack
+    [Export] public float PackPrice = 4f;
+    [Export] public float SliceBonus = 0f;   // extra price per slice for this topping
+    [Export] public bool IsMeat = false;     // decides Veggie vs Supreme
+
     [ExportGroup("Oven")]
     [Export] public float CupStrength = 0f; // pepperoni curls into little cups
     [Export(PropertyHint.Range, "0,0.5")] public float BakeShrink = 0.05f;

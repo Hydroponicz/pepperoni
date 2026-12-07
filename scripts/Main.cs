@@ -33,7 +33,7 @@ public partial class Main : Node3D
         var pizza = new Pizza { Name = "Pizza" };
         AddChild(pizza);
 
-        var hud = new Label { Position = new Vector2(24, 18) };
+        var hud = new Label { Position = new Vector2(24, 92) }; // pizza stats, below the top bar
         hud.AddThemeFontSizeOverride("font_size", 18);
         hud.AddThemeColorOverride("font_color", new Color(0.30f, 0.20f, 0.16f));
         hud.AddThemeColorOverride("font_outline_color", new Color(1f, 0.97f, 0.90f));
@@ -42,14 +42,25 @@ public partial class Main : Node3D
         layer.AddChild(hud);
         AddChild(layer);
 
-        AddChild(new KitchenController
+        var toppings = Toppings is { Length: > 0 } ? Toppings : DefaultToppings();
+        var game = new GameState { Name = "Game" };
+        game.Init(new Catalog(toppings));
+        AddChild(game);
+        var customers = new CustomerManager { Name = "Customers", Game = game };
+        AddChild(customers);
+
+        var kitchen = new KitchenController
         {
             Name = "Controller",
             Camera = camera,
             Pizza = pizza,
             Hud = hud,
-            Toppings = Toppings is { Length: > 0 } ? Toppings : DefaultToppings(),
-        });
+            Toppings = toppings,
+            Game = game,
+        };
+        AddChild(kitchen);
+
+        AddChild(new GameUi { Name = "GameUi", Game = game, Customers = customers, Kitchen = kitchen, Pizza = pizza });
     }
 
     public static ShaderMaterial Prop(Color color)
@@ -167,31 +178,31 @@ public partial class Main : Node3D
     {
         new ToppingDefinition
         {
-            DisplayName = "Pepperoni", Shape = ToppingShape.Disc, Size = new Vector3(0.042f, 0.0035f, 0.042f),
+            DisplayName = "Pepperoni", PackSize = 50f, PackPrice = 6f, SliceBonus = 0.5f, IsMeat = true, Shape = ToppingShape.Disc, Size = new Vector3(0.042f, 0.0035f, 0.042f),
             MassKg = 0.005f, Tint = new Color(0.74f, 0.17f, 0.13f), CupStrength = 0.35f, BakeShrink = 0.12f,
             PlaceholderMesh = new CylinderMesh { TopRadius = 0.021f, BottomRadius = 0.021f, Height = 0.0035f, RadialSegments = 16, Rings = 1 },
         },
         new ToppingDefinition
         {
-            DisplayName = "Mushroom", Shape = ToppingShape.Box, Size = new Vector3(0.032f, 0.004f, 0.026f),
+            DisplayName = "Mushroom", PackSize = 40f, PackPrice = 4f, SliceBonus = 0.25f, Shape = ToppingShape.Box, Size = new Vector3(0.032f, 0.004f, 0.026f),
             MassKg = 0.003f, Tint = new Color(0.88f, 0.80f, 0.68f), BakeShrink = 0.15f,
             PlaceholderMesh = new BoxMesh { Size = new Vector3(0.032f, 0.004f, 0.026f) },
         },
         new ToppingDefinition
         {
-            DisplayName = "Black olive", Shape = ToppingShape.Disc, Size = new Vector3(0.018f, 0.008f, 0.018f),
+            DisplayName = "Black olive", PackSize = 60f, PackPrice = 3f, SliceBonus = 0.25f, Shape = ToppingShape.Disc, Size = new Vector3(0.018f, 0.008f, 0.018f),
             MassKg = 0.002f, Tint = new Color(0.17f, 0.13f, 0.16f), Bounce = 0.15f,
             PlaceholderMesh = new TorusMesh { InnerRadius = 0.0035f, OuterRadius = 0.009f, Rings = 10, RingSegments = 6 },
         },
         new ToppingDefinition
         {
-            DisplayName = "Basil", Shape = ToppingShape.Box, Size = new Vector3(0.032f, 0.0015f, 0.02f),
+            DisplayName = "Basil", PackSize = 30f, PackPrice = 2.5f, Shape = ToppingShape.Box, Size = new Vector3(0.032f, 0.0015f, 0.02f),
             MassKg = 0.0006f, Tint = new Color(0.27f, 0.56f, 0.24f), AirDrag = 4f, Flutter = 0.6f, Flatten = 40f, BakeShrink = 0.2f,
             PlaceholderMesh = new SphereMesh { Radius = 0.016f, Height = 0.003f, RadialSegments = 8, Rings = 3 },
         },
         new ToppingDefinition
         {
-            DisplayName = "Green pepper", Shape = ToppingShape.Box, Size = new Vector3(0.045f, 0.005f, 0.009f),
+            DisplayName = "Green pepper", PackSize = 40f, PackPrice = 3f, SliceBonus = 0.25f, Shape = ToppingShape.Box, Size = new Vector3(0.045f, 0.005f, 0.009f),
             MassKg = 0.003f, Tint = new Color(0.32f, 0.62f, 0.26f), BakeShrink = 0.08f,
             PlaceholderMesh = new BoxMesh { Size = new Vector3(0.045f, 0.005f, 0.009f) },
         },
