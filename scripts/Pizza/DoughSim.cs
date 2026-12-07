@@ -25,18 +25,18 @@ public partial class DoughSim : Node3D
     public const string SurfaceGroup = "pizza_surface";
 
     [ExportGroup("Dough ball")]
-    [Export] public float BallRadiusCm = 8f;
+    [Export] public float BallRadiusCm = 5f;   // footprint of the dough ball
     [Export] public float DoughVolumeCm3 = 260f; // ~250 g ball, a Neapolitan-sized pizza
-    [Export(PropertyHint.Range, "4,24")] public int Rings = 12; // mesh resolution; 12 ≈ 470 vertices
+    [Export(PropertyHint.Range, "4,24")] public int Rings = 14; // mesh resolution; 14 ≈ 630 vertices
     [Export(PropertyHint.Range, "0,0.3")] public float Lumpiness = 0.07f;
 
     [ExportGroup("Material behaviour")]
     [Export] public float MinThicknessCm = 0.18f;   // can't go thinner than this (it would tear)
     [Export] public float SlumpThicknessCm = 1.5f;  // above this, dough slowly flows outward under its own weight
-    [Export] public float SlumpRate = 0.3f;         // 1/s
-    [Export] public float MaxThicknessCm = 2.2f;    // hard cap: dough spills sideways instead
-    [Export] public float ElasticReturn = 1.3f;     // 1/s: how fast stretched gluten pulls back
-    [Export] public float GlutenRelax = 3.0f;       // 1/s: how fast a stretch becomes permanent
+    [Export] public float SlumpRate = 0.015f;       // 1/s: a resting ball relaxes slowly, like real dough
+    [Export] public float MaxThicknessCm = 2.2f;    // squashed dough (e.g. the rim) can't pile higher than this
+    [Export] public float ElasticReturn = 0.5f;     // 1/s: how fast stretched gluten pulls back
+    [Export] public float GlutenRelax = 4.0f;       // 1/s: how fast a stretch becomes permanent
     [Export] public float EdgeSmoothing = 0.6f;     // 1/s: surface tension that keeps the outline round
     [Export(PropertyHint.Range, "1,10")] public int AreaIterations = 4;
 
@@ -53,6 +53,7 @@ public partial class DoughSim : Node3D
     private Vector2[] _p, _prev;
     private int[] _tri;          // 3 vertex indices per triangle, all CCW (positive signed area)
     private float[] _vol;        // dough volume per triangle (cm^3)
+    private float[] _tMax;       // per-triangle thickness cap: starts at the ball's height, tightens as dough is flattened
     private float[] _vertThick;  // area-weighted thickness per vertex (cm)
     private float[] _vertWeight;
     private int[] _ea, _eb;      // edges
@@ -158,25 +159,31 @@ public partial class DoughSim : Node3D
     }
 
     /// <summary>
-    /// Rolling pin. Dough under the pin strip is stretched along the roll
-    /// direction (plus a little sideways) until it's as thin as the pin gap.
+    /// Rolling pin. As the pin travels, dough in its contact strip is squeezed
+    /// down to the pin gap: material is stretched along the roll direction by
+    /// exactly the ratio thickness / gap over one pass, so faster, longer
+    /// strokes roll more dough, and a stationary pin does nothing (like a real one).
     /// </summary>
-    public void Roll(Vector2 centerM, Vector2 rollDir, float halfLengthM, float halfWidthM, float rate, float gapM, float dt)
+    public void Roll(Vector2 centerM, Vector2 rollDir, float pinSpeedMps, float halfLengthM, float halfWidthM, float gapM, float strength, float dt)
     {
-        if (Locked || rollDir.LengthSquared() < 1e-8f) return;
+        if (Locked || rollDir.LengthSquared() < 1e-8f || pinSpeedMps <= 1e-4f) return;
         rollDir = rollDir.Normalized();
         Vector2 axis = new(-rollDir.Y, rollDir.X);
         Vector2 c = centerM * 100f;
         float hl = halfLengthM * 100f, hw = halfWidthM * 100f, gap = gapM * 100f;
+        float speedCm = pinSpeedMps * 100f;
         for (int v = 0; v < _p.Length; v++)
         {
             Vector2 d = _p[v] - c;
             float across = d.Dot(rollDir), along = d.Dot(axis);
             if (Mathf.Abs(across) >= hw || Mathf.Abs(along) >= hl) continue;
+            float t = _vertThick[v];
+            if (t <= gap) continue;
             float w = 1f - (across / hw) * (across / hw);
             float wEnd = Mathf.Clamp((hl - Mathf.Abs(along)) / (0.15f * hl), 0f, 1f);
-            float k = rate * dt * w * wEnd * Squeeze(v, gap);
-            _p[v] += rollDir * (across * k) + axis * (along * k * 0.12f);
+            // Strain rate needed to reach t/gap over the time the pin takes to cross this point.
+            float k = Mathf.Min(strength * Mathf.Log(t / gap) * speedCm / (2f * hw), 30f) * w * wEnd * dt;
+            _p[v] += rollDir * (across * k) + axis * (along * k * 0.1f);
         }
     }
 
@@ -288,7 +295,7 @@ public partial class DoughSim : Node3D
         {
             Vector2 c = (_p[_tri[t * 3]] + _p[_tri[t * 3 + 1]] + _p[_tri[t * 3 + 2]]) / 3f;
             float rr = Mathf.Clamp(c.Length() / BallRadiusCm, 0f, 1f);
-            float dome = 0.35f + 0.65f * Mathf.Sqrt(1f - rr * rr);
+            float dome = 0.3f + 0.7f * Mathf.Sqrt(1f - rr * rr); // round dough ball, rounded sides from the rim mesh
             float lump = Mathf.Sin(c.X * 0.9f + s1) * Mathf.Sin(c.Y * 0.7f + s2) * 0.6f
                        + Mathf.Sin(c.X * 2.1f - c.Y * 1.7f + s3) * 0.4f;
             _vol[t] = Area(t) * dome * (1f + Lumpiness * lump);
@@ -296,6 +303,9 @@ public partial class DoughSim : Node3D
         }
         float scale = DoughVolumeCm3 / total;
         for (int t = 0; t < triCount; t++) _vol[t] *= scale;
+        _tMax = new float[triCount];
+        for (int t = 0; t < triCount; t++)
+            _tMax[t] = Mathf.Max(MaxThicknessCm, _vol[t] / Area(t) * 1.05f);
 
         // Unique edges with plastic rest lengths.
         var seen = new HashSet<long>();
@@ -378,7 +388,7 @@ public partial class DoughSim : Node3D
             for (int t = 0; t < triCount; t++)
             {
                 float a = Area(t);
-                float aMin = _vol[t] / MaxThicknessCm;
+                float aMin = _vol[t] / _tMax[t];
                 float aMax = _vol[t] / MinThicknessCm;
                 if (a < aMin) ProjectArea(t, a, aMin, 1f);
                 else if (a > aMax) ProjectArea(t, a, aMax, 1f);
@@ -389,6 +399,11 @@ public partial class DoughSim : Node3D
                 }
             }
         }
+
+        // A ball may be tall, but once a spot has been flattened it can't
+        // re-stack higher than MaxThicknessCm (it spills sideways instead).
+        for (int t = 0; t < triCount; t++)
+            _tMax[t] = Mathf.Min(_tMax[t], Mathf.Max(MaxThicknessCm, _vol[t] / Mathf.Max(Area(t), 1e-6f) * 1.05f));
 
         // 3. Surface tension on the outline keeps the edge round and smooth.
         float kSmooth = 1f - Mathf.Exp(-EdgeSmoothing * dt);

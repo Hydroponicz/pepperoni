@@ -1,46 +1,62 @@
 using Godot;
+using System.Collections.Generic;
 
 namespace Pepperoni;
 
 /// <summary>
-/// Mouse-driven tools.
-///   1 Shape    LMB press/stretch with your hands, RMB drag = rolling pin
-///   2 Sauce    LMB spread with the ladle (spiral outwards!), RMB pour more
-///   3 Cheese   LMB shake cheese
-///   4 Toppings LMB drop (fling by moving the mouse), RMB remove, Q/E choose
-///   5 Bake     LMB or B to bake
-///   R reset, mouse wheel zoom, middle-drag orbit
+/// Mouse-driven tools plus the on-screen toolbar.
+///   Dough    LMB: press the ball flat with your hands   RMB drag: rolling pin
+///   Sauce    LMB: hold still to pour, move to spread (spiral outwards!)
+///   Cheese   LMB: sprinkle
+///   Toppings LMB: drop (flick to toss)   RMB: remove   (pick in the toolbar, or Q/E)
+///   Bake     LMB: into the oven
+/// Keys 1-5 also switch tools, B bakes, R = new pizza, wheel zooms, middle-drag orbits.
+/// Clicks on the toolbar never reach the kitchen.
 /// </summary>
 public partial class KitchenController : Node3D
 {
-    public enum Tool { Shape, Sauce, Cheese, Toppings, Bake }
+    public enum Tool { Dough, Sauce, Cheese, Toppings, Bake }
 
     public Camera3D Camera { get; set; }
     public Pizza Pizza { get; set; }
     public Label Hud { get; set; }
     public ToppingDefinition[] Toppings { get; set; }
 
-    [Export] public float HandRadius = 0.035f;
-    [Export] public float HandRate = 0.9f;      // 1/s expansion under the palm
+    [ExportGroup("Hands")]
+    [Export] public float HandRadius = 0.04f;
+    [Export] public float HandRate = 1.6f;      // 1/s expansion under the palm
     [Export] public float HandGap = 0.0045f;    // hands can't press thinner than this
+    [ExportGroup("Rolling pin")]
     [Export] public float PinHalfLength = 0.2f;
-    [Export] public float PinHalfWidth = 0.015f;
-    [Export] public float PinRate = 2.5f;
+    [Export] public float PinHalfWidth = 0.02f;
+    [Export] public float PinStrength = 0.8f;   // 1 = reaches the gap in a single pass
     [Export] public float PinGap = 0.003f;
+    [Export] public float PinRadius = 0.022f;
+    [ExportGroup("Other tools")]
     [Export] public float LadleRadius = 0.04f;
+    [Export] public float LadlePourSpeed = 0.08f; // m/s: slower than this counts as "holding still" (pours)
     [Export] public float CheeseRadius = 0.035f;
     [Export] public float DropInterval = 0.14f;
 
-    private Tool _tool = Tool.Shape;
+    private Tool _tool = Tool.Dough;
     private int _toppingIndex;
     private Vector2 _cursor, _prevCursor, _smoothedCursor;
     private Vector2 _rollDir = new(0f, 1f);
-    private float _pinSpin, _dropTimer;
-    private bool _lmbWas, _rmbWas, _orbiting;
-    private float _camYaw, _camPitch = Mathf.DegToRad(52f), _camDist = 0.62f;
+    private float _pinSpin, _pinSpeed, _pinY, _dropTimer;
+    private bool _worldLmb, _worldRmb, _lmbWas, _rmbWas, _orbiting;
+    private float _camYaw, _camPitch = Mathf.DegToRad(52f), _camDist = 0.55f;
     private MeshInstance3D _ring, _pin;
     private StandardMaterial3D _ringMat;
     private readonly RandomNumberGenerator _rng = new();
+
+    // UI
+    private readonly Dictionary<Tool, Button> _toolButtons = new();
+    private readonly List<Button> _toppingButtons = new();
+    private HBoxContainer _toppingRow;
+    private Label _hint;
+
+    private bool Lmb => _worldLmb && Input.IsMouseButtonPressed(MouseButton.Left);
+    private bool Rmb => _worldRmb && Input.IsMouseButtonPressed(MouseButton.Right);
 
     public override void _Ready()
     {
@@ -63,37 +79,60 @@ public partial class KitchenController : Node3D
         _pin = new MeshInstance3D
         {
             Name = "RollingPin",
-            Mesh = new CylinderMesh { TopRadius = 0.022f, BottomRadius = 0.022f, Height = PinHalfLength * 2f, RadialSegments = 10, Rings = 1 },
+            Mesh = new CylinderMesh { TopRadius = PinRadius, BottomRadius = PinRadius, Height = PinHalfLength * 2f, RadialSegments = 10, Rings = 1 },
             MaterialOverride = Main.Prop(new Color(0.86f, 0.68f, 0.47f)),
             Visible = false,
         };
         AddChild(_pin);
+
+        BuildUi();
+        SetTool(Tool.Dough);
         UpdateCamera();
     }
 
+    // ------------------------------------------------------------------
+    // Input
+    // ------------------------------------------------------------------
+
+    // Releases are seen here (before the GUI), so a drag that ends over a button can't get stuck.
+    public override void _Input(InputEvent e)
+    {
+        if (e is InputEventMouseButton { Pressed: false } mb)
+        {
+            if (mb.ButtonIndex == MouseButton.Left) _worldLmb = false;
+            if (mb.ButtonIndex == MouseButton.Right) _worldRmb = false;
+            if (mb.ButtonIndex == MouseButton.Middle) _orbiting = false;
+        }
+    }
+
+    // Presses only arrive here if no button/UI took them, i.e. the click was on the kitchen.
     public override void _UnhandledInput(InputEvent e)
     {
         if (e is InputEventKey { Pressed: true, Echo: false } k)
         {
             switch (k.Keycode)
             {
-                case Key.Key1: _tool = Tool.Shape; break;
-                case Key.Key2: _tool = Tool.Sauce; break;
-                case Key.Key3: _tool = Tool.Cheese; break;
-                case Key.Key4: _tool = Tool.Toppings; break;
-                case Key.Key5: _tool = Tool.Bake; break;
-                case Key.Q: _toppingIndex = (_toppingIndex + Toppings.Length - 1) % Toppings.Length; break;
-                case Key.E: _toppingIndex = (_toppingIndex + 1) % Toppings.Length; break;
+                case Key.Key1: SetTool(Tool.Dough); break;
+                case Key.Key2: SetTool(Tool.Sauce); break;
+                case Key.Key3: SetTool(Tool.Cheese); break;
+                case Key.Key4: SetTool(Tool.Toppings); break;
+                case Key.Key5: SetTool(Tool.Bake); break;
+                case Key.Q: SelectTopping((_toppingIndex + Toppings.Length - 1) % Toppings.Length); break;
+                case Key.E: SelectTopping((_toppingIndex + 1) % Toppings.Length); break;
                 case Key.B: Pizza.StartBake(); break;
-                case Key.R: Pizza.ResetPizza(); break;
+                case Key.R: NewPizza(); break;
             }
         }
-        else if (e is InputEventMouseButton mb)
+        else if (e is InputEventMouseButton { Pressed: true } mb)
         {
-            if (mb.ButtonIndex == MouseButton.WheelUp) _camDist = Mathf.Max(0.25f, _camDist * 0.92f);
-            if (mb.ButtonIndex == MouseButton.WheelDown) _camDist = Mathf.Min(1.4f, _camDist / 0.92f);
-            if (mb.ButtonIndex == MouseButton.Middle) _orbiting = mb.Pressed;
-            UpdateCamera();
+            switch (mb.ButtonIndex)
+            {
+                case MouseButton.Left: _worldLmb = true; break;
+                case MouseButton.Right: _worldRmb = true; break;
+                case MouseButton.Middle: _orbiting = true; break;
+                case MouseButton.WheelUp: _camDist = Mathf.Max(0.25f, _camDist * 0.92f); UpdateCamera(); break;
+                case MouseButton.WheelDown: _camDist = Mathf.Min(1.4f, _camDist / 0.92f); UpdateCamera(); break;
+            }
         }
         else if (e is InputEventMouseMotion mm && _orbiting)
         {
@@ -110,23 +149,48 @@ public partial class KitchenController : Node3D
         Camera.LookAtFromPosition(offset * _camDist, new Vector3(0f, 0.01f, 0f), Vector3.Up);
     }
 
+    private void SetTool(Tool tool)
+    {
+        _tool = tool;
+        foreach (var (t, b) in _toolButtons) b.SetPressedNoSignal(t == tool);
+        _toppingRow.Visible = tool == Tool.Toppings;
+    }
+
+    private void SelectTopping(int index)
+    {
+        _toppingIndex = index;
+        for (int i = 0; i < _toppingButtons.Count; i++) _toppingButtons[i].SetPressedNoSignal(i == index);
+        SetTool(Tool.Toppings);
+    }
+
+    private void NewPizza()
+    {
+        Pizza.ResetPizza();
+        SetTool(Tool.Dough);
+    }
+
+    // ------------------------------------------------------------------
+    // Tools
+    // ------------------------------------------------------------------
+
     public override void _PhysicsProcess(double delta)
     {
         float dt = (float)delta;
         _prevCursor = _cursor;
         if (!TryGetCursor(out _cursor)) { _cursor = _prevCursor; return; }
         Vector2 move = _cursor - _prevCursor;
+        float speed = move.Length() / dt;
 
-        bool lmb = Input.IsMouseButtonPressed(MouseButton.Left);
-        bool rmb = Input.IsMouseButtonPressed(MouseButton.Right);
+        bool lmb = Lmb, rmb = Rmb;
         bool lmbDown = lmb && !_lmbWas, rmbDown = rmb && !_rmbWas;
         _lmbWas = lmb;
         _rmbWas = rmb;
+        _pinSpeed = 0f;
         if (Pizza.IsBaking) return;
 
         switch (_tool)
         {
-            case Tool.Shape:
+            case Tool.Dough:
                 if (lmb) Pizza.Dough.Press(_cursor, HandRadius, HandRate, HandGap, dt);
                 else if (rmb)
                 {
@@ -136,15 +200,21 @@ public partial class KitchenController : Node3D
                         if (m.Dot(_rollDir) < 0f) m = -m; // a pin is a line: direction sign doesn't matter
                         _rollDir = _rollDir.Lerp(m, 0.35f).Normalized();
                     }
-                    float speed = Mathf.Clamp(move.Length() / dt / 0.25f, 0f, 1f);
-                    Pizza.Dough.Roll(_cursor, _rollDir, PinHalfLength, PinHalfWidth, PinRate * (0.35f + speed), PinGap, dt);
-                    _pinSpin += move.Dot(_rollDir) / 0.022f;
+                    _pinSpeed = Mathf.Abs(move.Dot(_rollDir)) / dt;
+                    Pizza.Dough.Roll(_cursor, _rollDir, _pinSpeed, PinHalfLength, PinHalfWidth, PinGap, PinStrength, dt);
+                    _pinSpin += move.Dot(_rollDir) / PinRadius;
                 }
                 break;
 
             case Tool.Sauce:
                 if (lmb || rmb) Pizza.EnsureLocked();
-                if (lmb) Pizza.Sauce.Spread(_cursor, move, LadleRadius, dt);
+                if (lmb)
+                {
+                    // Like a real ladle: hold still to pour a puddle, then move to spread it.
+                    float still = 1f - Mathf.Clamp(speed / LadlePourSpeed, 0f, 1f);
+                    if (still > 0f) Pizza.Sauce.Pour(_cursor, LadleRadius * 0.75f, dt * still);
+                    Pizza.Sauce.Spread(_cursor, move, LadleRadius, dt);
+                }
                 if (rmb) Pizza.Sauce.Pour(_cursor, LadleRadius * 0.75f, dt);
                 break;
 
@@ -211,58 +281,180 @@ public partial class KitchenController : Node3D
         return true;
     }
 
+    // ------------------------------------------------------------------
+    // Visuals + HUD
+    // ------------------------------------------------------------------
+
     public override void _Process(double delta)
     {
         float dt = (float)delta;
         _smoothedCursor = _smoothedCursor.Lerp(_cursor, 1f - Mathf.Exp(-25f * dt));
-        bool lmb = Input.IsMouseButtonPressed(MouseButton.Left);
-        bool rmb = Input.IsMouseButtonPressed(MouseButton.Right);
+        bool lmb = Lmb, rmb = Rmb;
 
         float radius = _tool switch
         {
-            Tool.Shape => HandRadius,
+            Tool.Dough => HandRadius,
             Tool.Sauce => LadleRadius,
             Tool.Cheese => CheeseRadius,
             Tool.Toppings => 0.015f,
             _ => 0.12f,
         };
-        Color color = _tool switch
+        _ringMat.AlbedoColor = _tool switch
         {
-            Tool.Shape => new Color(1f, 0.95f, 0.85f, 0.7f),
+            Tool.Dough => new Color(1f, 0.95f, 0.85f, 0.7f),
             Tool.Sauce => new Color(0.95f, 0.3f, 0.2f, 0.7f),
             Tool.Cheese => new Color(1f, 0.9f, 0.5f, 0.7f),
             Tool.Toppings => new Color(0.6f, 0.9f, 0.5f, 0.7f),
             _ => new Color(1f, 0.6f, 0.3f, 0.7f),
         };
-        _ringMat.AlbedoColor = color;
         float press = (lmb || rmb) ? 0.85f : 1f; // ring tightens while you press: tactile
         float y = Pizza.SurfaceHeightLocal(_smoothedCursor) + 0.002f;
         _ring.GlobalTransform = new Transform3D(Basis.FromScale(new Vector3(radius * press, radius * 0.4f, radius * press)),
             Pizza.ToGlobal(new Vector3(_smoothedCursor.X, y, _smoothedCursor.Y)));
 
-        bool pinVisible = _tool == Tool.Shape && rmb && !Pizza.Dough.Locked;
+        bool pinVisible = _tool == Tool.Dough && rmb && !Pizza.Dough.Locked;
         _pin.Visible = pinVisible;
         _ring.Visible = !pinVisible;
         if (pinVisible)
         {
             var axis = new Vector3(-_rollDir.Y, 0f, _rollDir.X);
+            // Ride on top of the dough under the pin, so it visibly squashes it down.
+            float top = PinGap;
+            for (int i = -4; i <= 4; i++)
+            {
+                Vector2 p = _cursor + new Vector2(axis.X, axis.Z) * (PinHalfLength * i / 4f);
+                top = Mathf.Max(top, Pizza.DoughHeightAt(p));
+            }
+            _pinY = Mathf.Lerp(_pinY, top, 1f - Mathf.Exp(-12f * dt));
             // Right-handed basis whose Y (the cylinder's axis) lies along the pin; then spin it as it rolls.
             var basis = new Basis(Vector3.Up, axis, Vector3.Up.Cross(axis)) * new Basis(Vector3.Up, _pinSpin);
-            _pin.GlobalTransform = new Transform3D(basis, Pizza.ToGlobal(new Vector3(_smoothedCursor.X, PinGap + 0.022f, _smoothedCursor.Y)));
+            _pin.GlobalTransform = new Transform3D(basis, Pizza.ToGlobal(new Vector3(_smoothedCursor.X, _pinY + PinRadius, _smoothedCursor.Y)));
         }
+        else _pinY = PinGap;
 
-        if (Hud != null)
+        _hint.Text = HintText();
+        if (Hud != null) Hud.Text = Pizza.Describe();
+    }
+
+    private string HintText()
+    {
+        if (Pizza.IsBaking) return "Baking...";
+        if (Pizza.Bake >= 1f) return "Ta-da! A fresh pizza.  Click  New pizza  to make another.";
+        return _tool switch
         {
-            string tool = _tool == Tool.Toppings ? $"Toppings: {Toppings[_toppingIndex].DisplayName}  (Q/E)" : _tool.ToString();
-            string hint = _tool switch
-            {
-                Tool.Shape => Pizza.Dough.Locked ? "The dough is set. Press R to start a new pizza." : "LMB: press & stretch    RMB drag: rolling pin",
-                Tool.Sauce => "LMB: spread with the ladle (spiral outwards)    RMB: pour more",
-                Tool.Cheese => "LMB: sprinkle cheese",
-                Tool.Toppings => "LMB: drop (flick to toss)    RMB: remove",
-                _ => Pizza.IsBaking ? "Baking..." : "LMB or B: into the oven!",
-            };
-            Hud.Text = $"[{(int)_tool + 1}] {tool}\n{hint}\n\n{Pizza.Describe()}";
+            Tool.Dough when Pizza.Dough.Locked => "The dough is set now that it has sauce or toppings.  New pizza  starts over.",
+            Tool.Dough => "LEFT-click and hold on the ball to press it flat.   RIGHT-drag across it to use the rolling pin.\nHappy with the shape? Click  Sauce.",
+            Tool.Sauce => "LEFT-click and hold still to pour sauce, then move in a spiral to spread it.\nLeave a little crust bare at the edge.",
+            Tool.Cheese => "LEFT-click and hold to sprinkle cheese.",
+            Tool.Toppings => $"LEFT-click to drop {Toppings[_toppingIndex].DisplayName} (hold to keep dropping, flick to toss).   RIGHT-click a topping to remove it.",
+            _ => "LEFT-click (or B) to bake!",
+        };
+    }
+
+    private void BuildUi()
+    {
+        var layer = new CanvasLayer { Name = "Toolbar", Layer = 2 };
+        AddChild(layer);
+
+        var column = new VBoxContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Alignment = BoxContainer.AlignmentMode.End,
+        };
+        column.AddThemeConstantOverride("separation", 10);
+        layer.AddChild(column);
+        column.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomWide);
+        column.OffsetTop = -230;
+        column.OffsetBottom = -18;
+
+        _hint = new Label
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _hint.AddThemeFontSizeOverride("font_size", 20);
+        _hint.AddThemeColorOverride("font_color", new Color(1f, 0.96f, 0.88f));
+        _hint.AddThemeColorOverride("font_outline_color", new Color(0.22f, 0.13f, 0.10f));
+        _hint.AddThemeConstantOverride("outline_size", 8);
+        column.AddChild(_hint);
+
+        _toppingRow = Row();
+        column.AddChild(_toppingRow);
+        var toppingGroup = new ButtonGroup();
+        for (int i = 0; i < Toppings.Length; i++)
+        {
+            int index = i;
+            var b = CozyButton(Toppings[i].DisplayName, new Color(0.38f, 0.55f, 0.34f), 40);
+            b.ButtonGroup = toppingGroup;
+            b.Pressed += () => SelectTopping(index);
+            _toppingButtons.Add(b);
+            _toppingRow.AddChild(b);
         }
+        _toppingButtons[0].SetPressedNoSignal(true);
+
+        var toolRow = Row();
+        column.AddChild(toolRow);
+        var toolGroup = new ButtonGroup();
+        AddToolButton(toolRow, toolGroup, Tool.Dough, "1  Dough", new Color(0.80f, 0.66f, 0.46f));
+        AddToolButton(toolRow, toolGroup, Tool.Sauce, "2  Sauce", new Color(0.74f, 0.24f, 0.16f));
+        AddToolButton(toolRow, toolGroup, Tool.Cheese, "3  Cheese", new Color(0.86f, 0.70f, 0.30f));
+        AddToolButton(toolRow, toolGroup, Tool.Toppings, "4  Toppings", new Color(0.38f, 0.55f, 0.34f));
+        AddToolButton(toolRow, toolGroup, Tool.Bake, "5  Bake", new Color(0.82f, 0.45f, 0.22f));
+        var spacer = new Control { CustomMinimumSize = new Vector2(24, 0), MouseFilter = Control.MouseFilterEnum.Ignore };
+        toolRow.AddChild(spacer);
+        var reset = CozyButton("New pizza", new Color(0.45f, 0.36f, 0.42f), 52);
+        reset.ToggleMode = false;
+        reset.Pressed += NewPizza;
+        toolRow.AddChild(reset);
+    }
+
+    private static HBoxContainer Row()
+    {
+        var row = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center, MouseFilter = Control.MouseFilterEnum.Ignore };
+        row.AddThemeConstantOverride("separation", 10);
+        return row;
+    }
+
+    private void AddToolButton(HBoxContainer row, ButtonGroup group, Tool tool, string text, Color color)
+    {
+        var b = CozyButton(text, color, 52);
+        b.ButtonGroup = group;
+        b.Pressed += () => SetTool(tool);
+        _toolButtons[tool] = b;
+        row.AddChild(b);
+    }
+
+    private static Button CozyButton(string text, Color color, int height)
+    {
+        var b = new Button
+        {
+            Text = text,
+            ToggleMode = true,
+            FocusMode = Control.FocusModeEnum.None, // keyboard shortcuts keep working
+            CustomMinimumSize = new Vector2(height > 45 ? 140 : 110, height),
+            MouseDefaultCursorShape = Control.CursorShape.PointingHand,
+        };
+        var cream = new Color(1f, 0.95f, 0.86f);
+        var dark = new Color(0.24f, 0.15f, 0.11f);
+        b.AddThemeStyleboxOverride("normal", Box(cream, color.Darkened(0.2f), 3));
+        b.AddThemeStyleboxOverride("hover", Box(cream.Lerp(color, 0.25f), color.Darkened(0.2f), 3));
+        b.AddThemeStyleboxOverride("pressed", Box(color, color.Darkened(0.45f), 4));
+        b.AddThemeStyleboxOverride("hover_pressed", Box(color.Lightened(0.08f), color.Darkened(0.45f), 4));
+        b.AddThemeStyleboxOverride("focus", new StyleBoxEmpty());
+        b.AddThemeColorOverride("font_color", dark);
+        b.AddThemeColorOverride("font_hover_color", dark);
+        b.AddThemeColorOverride("font_pressed_color", cream);
+        b.AddThemeColorOverride("font_hover_pressed_color", cream);
+        b.AddThemeFontSizeOverride("font_size", height > 45 ? 19 : 16);
+        return b;
+    }
+
+    private static StyleBoxFlat Box(Color bg, Color border, int borderWidth)
+    {
+        var s = new StyleBoxFlat { BgColor = bg, BorderColor = border, ShadowColor = new Color(0f, 0f, 0f, 0.25f), ShadowSize = 4 };
+        s.SetBorderWidthAll(borderWidth);
+        s.SetCornerRadiusAll(16);
+        s.SetContentMarginAll(10);
+        return s;
     }
 }
