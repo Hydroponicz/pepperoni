@@ -1,0 +1,21 @@
+# Godot
+.godot/
+.import/
+export.cfg
+export_credentials.cfg
+*.translation
+
+# .NET
+.mono/
+bin/
+obj/
+*.user
+.vs/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Raw Meshy downloads you haven't cleaned up yet
+assets/meshy/_raw/
