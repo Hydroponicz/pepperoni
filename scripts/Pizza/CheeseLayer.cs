@@ -19,9 +19,9 @@ public partial class CheeseLayer : Node3D
     [Export] public float DropHeight = 0.14f;
     [Export] public float AirDrag = 3f;
     [Export] public float MaxPileM = 0.012f;
-    [Export] public Color RawColor = new(1.0f, 0.97f, 0.88f);
-    [Export] public Color MeltColor = new(1.0f, 0.90f, 0.62f);
-    [Export] public Color BrownColor = new(0.86f, 0.58f, 0.30f);
+    [Export] public Color RawColor = new(0.95f, 0.89f, 0.74f);
+    [Export] public Color MeltColor = new(0.97f, 0.82f, 0.50f);
+    [Export] public Color BrownColor = new(0.72f, 0.42f, 0.18f);
 
     public Pizza Pizza { get; set; }
     public float[] Pile { get; private set; }

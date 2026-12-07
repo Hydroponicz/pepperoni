@@ -3,8 +3,8 @@
 // what keeps AI-generated assets looking like they belong to one world.
 
 uniform float toon_softness : hint_range(0.0, 0.5) = 0.12;
-uniform float toon_mid_band : hint_range(0.0, 1.0) = 0.35;
-uniform float rim_strength : hint_range(0.0, 1.0) = 0.12;
+uniform float toon_mid_band : hint_range(0.0, 1.0) = 0.45;
+uniform float rim_strength : hint_range(0.0, 1.0) = 0.05;
 uniform float spec_strength : hint_range(0.0, 2.0) = 0.6;
 
 void light() {

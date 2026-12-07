@@ -2,6 +2,7 @@ shader_type spatial;
 render_mode cull_back;
 
 #include "res://shaders/cozy_light.gdshaderinc"
+#include "res://shaders/cozy_noise.gdshaderinc"
 
 // Sauce amount in mm, written by SauceLayer.cs into a float texture over the pizza grid.
 uniform sampler2D sauce_map : filter_linear, repeat_disable;
@@ -9,33 +10,16 @@ uniform float paint_extent = 0.22;
 uniform float film_mm = 0.6;
 uniform float bake : hint_range(0.0, 1.0) = 0.0;
 
-uniform vec3 raw_dough : source_color = vec3(0.97, 0.91, 0.79);
-uniform vec3 baked_dough : source_color = vec3(0.93, 0.67, 0.37);
-uniform vec3 char_color : source_color = vec3(0.32, 0.19, 0.12);
-uniform vec3 sauce_raw : source_color = vec3(0.82, 0.18, 0.10);
-uniform vec3 sauce_baked : source_color = vec3(0.62, 0.13, 0.07);
-uniform float flour_dust : hint_range(0.0, 1.0) = 0.35;
+uniform vec3 raw_dough : source_color = vec3(0.90, 0.79, 0.62);
+uniform vec3 baked_dough : source_color = vec3(0.86, 0.55, 0.26);
+uniform vec3 char_color : source_color = vec3(0.24, 0.13, 0.08);
+uniform vec3 sauce_raw : source_color = vec3(0.72, 0.12, 0.06);
+uniform vec3 sauce_baked : source_color = vec3(0.52, 0.09, 0.04);
+uniform float flour_dust : hint_range(0.0, 1.0) = 0.2;
 
 varying vec2 local_xz;
 varying float top_face; // COLOR.r: 1 on the top surface, 0 on the rim
 varying float crust;    // COLOR.g: 0 in the middle, 1 at the edge
-
-float hash21(vec2 p) {
-	p = fract(p * vec2(123.34, 456.21));
-	p += dot(p, p + 45.32);
-	return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-	vec2 i = floor(p);
-	vec2 f = fract(p);
-	vec2 u = f * f * (3.0 - 2.0 * f);
-	float a = hash21(i);
-	float b = hash21(i + vec2(1.0, 0.0));
-	float c = hash21(i + vec2(0.0, 1.0));
-	float d = hash21(i + vec2(1.0, 1.0));
-	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
 
 vec2 sauce_uv(vec2 xz) {
 	return xz / (2.0 * paint_extent) + 0.5;
