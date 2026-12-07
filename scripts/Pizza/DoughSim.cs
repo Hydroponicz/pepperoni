@@ -25,7 +25,7 @@ public partial class DoughSim : Node3D
     public const string SurfaceGroup = "pizza_surface";
 
     [ExportGroup("Dough ball")]
-    [Export] public float BallRadiusCm = 5f;   // footprint of the dough ball
+    [Export] public float BallRadiusCm = 4f;   // radius of the dough ball at its widest
     [Export] public float DoughVolumeCm3 = 260f; // ~250 g ball, a Neapolitan-sized pizza
     [Export(PropertyHint.Range, "4,24")] public int Rings = 14; // mesh resolution; 14 ≈ 630 vertices
     [Export(PropertyHint.Range, "0,0.3")] public float Lumpiness = 0.07f;
@@ -33,7 +33,8 @@ public partial class DoughSim : Node3D
     [ExportGroup("Material behaviour")]
     [Export] public float MinThicknessCm = 0.18f;   // can't go thinner than this (it would tear)
     [Export] public float SlumpThicknessCm = 1.5f;  // above this, dough slowly flows outward under its own weight
-    [Export] public float SlumpRate = 0.015f;       // 1/s: a resting ball relaxes slowly, like real dough
+    [Export] public float SlumpRate = 0.3f;         // 1/s: how fast over-thick flattened dough spreads
+    [Export] public float BallRelaxRate = 0.004f;   // 1/s: an untouched ball sags very slowly, like real resting dough
     [Export] public float MaxThicknessCm = 2.2f;    // squashed dough (e.g. the rim) can't pile higher than this
     [Export] public float ElasticReturn = 0.5f;     // 1/s: how fast stretched gluten pulls back
     [Export] public float GlutenRelax = 4.0f;       // 1/s: how fast a stretch becomes permanent
@@ -59,6 +60,7 @@ public partial class DoughSim : Node3D
     private int[] _ea, _eb;      // edges
     private float[] _erest;      // plastic rest lengths
     private int[] _loop;         // boundary vertices, in order
+    private int[] _innerOf;      // for each boundary vertex, its neighbour one ring in
     private float[] _crust;      // 0 in the middle, 1 at the rim
     private int[] _ringOf;
     private float _bake;
@@ -282,6 +284,10 @@ public partial class DoughSim : Node3D
         _ringOf = ringOf.ToArray();
         _tri = tris.ToArray();
         _loop = rings[Rings];
+        _innerOf = new int[_loop.Length];
+        int[] innerRing = rings[Rings - 1];
+        for (int i = 0; i < _loop.Length; i++)
+            _innerOf[i] = innerRing[Mathf.RoundToInt(i * (float)innerRing.Length / _loop.Length) % innerRing.Length];
 
         int triCount = _tri.Length / 3;
         for (int t = 0; t < triCount; t++) // make every triangle CCW
@@ -295,7 +301,7 @@ public partial class DoughSim : Node3D
         {
             Vector2 c = (_p[_tri[t * 3]] + _p[_tri[t * 3 + 1]] + _p[_tri[t * 3 + 2]]) / 3f;
             float rr = Mathf.Clamp(c.Length() / BallRadiusCm, 0f, 1f);
-            float dome = 0.3f + 0.7f * Mathf.Sqrt(1f - rr * rr); // round dough ball, rounded sides from the rim mesh
+            float dome = 0.45f + 0.55f * Mathf.Sqrt(1f - rr * rr); // upper half of a ball; the rim mesh draws the underside
             float lump = Mathf.Sin(c.X * 0.9f + s1) * Mathf.Sin(c.Y * 0.7f + s2) * 0.6f
                        + Mathf.Sin(c.X * 2.1f - c.Y * 1.7f + s3) * 0.4f;
             _vol[t] = Area(t) * dome * (1f + Lumpiness * lump);
@@ -394,7 +400,9 @@ public partial class DoughSim : Node3D
                 else if (a > aMax) ProjectArea(t, a, aMax, 1f);
                 else if (it == 0)
                 {
-                    float aSlump = _vol[t] / SlumpThicknessCm;
+                    // Untouched ball dough rests at its own (tall) height; flattened dough slumps.
+                    float rest = _tMax[t] > MaxThicknessCm ? _tMax[t] / 1.05f : SlumpThicknessCm;
+                    float aSlump = _vol[t] / rest;
                     if (a < aSlump) ProjectArea(t, a, aSlump, kSlump);
                 }
             }
@@ -403,7 +411,10 @@ public partial class DoughSim : Node3D
         // A ball may be tall, but once a spot has been flattened it can't
         // re-stack higher than MaxThicknessCm (it spills sideways instead).
         for (int t = 0; t < triCount; t++)
-            _tMax[t] = Mathf.Min(_tMax[t], Mathf.Max(MaxThicknessCm, _vol[t] / Mathf.Max(Area(t), 1e-6f) * 1.05f));
+        {
+            float relaxed = _tMax[t] - (_tMax[t] - MaxThicknessCm) * BallRelaxRate * dt;
+            _tMax[t] = Mathf.Min(relaxed, Mathf.Max(MaxThicknessCm, _vol[t] / Mathf.Max(Area(t), 1e-6f) * 1.05f));
+        }
 
         // 3. Surface tension on the outline keeps the edge round and smooth.
         float kSmooth = 1f - Mathf.Exp(-EdgeSmoothing * dt);
@@ -498,14 +509,16 @@ public partial class DoughSim : Node3D
                 Vector3.Up, new Color(1, _crust[a], 0), new Color(1, _crust[b], 0), new Color(1, _crust[c], 0));
         }
 
-        // Rounded rim: top edge -> bulging middle -> tucked-in bottom.
+        // Side of the dough, drawn as a few rings going from the top edge down to the board.
+        // Two shapes, blended per vertex by how steep the top surface is at the edge:
+        //  * flattened dough (flat or raised crust at the edge): a rounded lip bulging outward
+        //  * a dough ball (top surface plunging at the edge): the underside of a sphere, tucked in
+        const int segments = 4;
         int n = _loop.Length;
         Vector2 centroid = Vector2.Zero;
         foreach (int v in _loop) centroid += _p[v];
         centroid /= n;
-        var top = new Vector3[n];
-        var mid = new Vector3[n];
-        var bot = new Vector3[n];
+        var ringPts = new Vector3[segments + 1, n];
         var outward = new Vector3[n];
         for (int i = 0; i < n; i++)
         {
@@ -513,21 +526,38 @@ public partial class DoughSim : Node3D
             Vector2 tangent = _p[_loop[(i + 1) % n]] - _p[_loop[(i + n - 1) % n]];
             Vector2 nrm = new Vector2(tangent.Y, -tangent.X).Normalized();
             if (nrm.Dot(_p[v] - centroid) < 0f) nrm = -nrm;
-            float h = HeightCm(v);
-            top[i] = SimToMesh(_p[v], h);
-            mid[i] = SimToMesh(_p[v] + nrm * (0.45f * h), 0.55f * h);
-            bot[i] = SimToMesh(_p[v] + nrm * (0.25f * h), 0f);
             outward[i] = new Vector3(nrm.X, 0f, nrm.Y);
+
+            float h = HeightCm(v);
+            int inner = _innerOf[i];
+            float slope = (HeightCm(inner) - h) / Mathf.Max((_p[inner] - _p[v]).Length(), 1e-3f);
+            float ball = Mathf.SmoothStep(0.4f, 1.5f, slope);
+            float rho = h / 0.866f; // sphere whose lower part reaches the board 60° below its equator
+
+            for (int k = 0; k <= segments; k++)
+            {
+                float t = k / (float)segments;
+                float outLip = h * (0.4f * Mathf.Sin(Mathf.Pi * t) + 0.25f * t);
+                float yLip = h * 0.5f * (1f + Mathf.Cos(Mathf.Pi * t));
+                float beta = -t * Mathf.Pi / 3f;
+                float outBall = rho * (Mathf.Cos(beta) - 1f);
+                float yBall = h + rho * Mathf.Sin(beta);
+                float o = Mathf.Lerp(outLip, outBall, ball);
+                float y = Mathf.Max(0f, Mathf.Lerp(yLip, yBall, ball));
+                ringPts[k, i] = SimToMesh(_p[v] + nrm * o, y);
+            }
         }
         var rim = new Color(0, 1, 0);
         for (int i = 0; i < n; i++)
         {
             int j = (i + 1) % n;
             Vector3 o = (outward[i] + outward[j]).Normalized();
-            EmitTri(top[i], top[j], mid[j], o + Vector3.Up * 0.6f, rim, rim, rim);
-            EmitTri(top[i], mid[j], mid[i], o + Vector3.Up * 0.6f, rim, rim, rim);
-            EmitTri(mid[i], mid[j], bot[j], o, rim, rim, rim);
-            EmitTri(mid[i], bot[j], bot[i], o, rim, rim, rim);
+            for (int k = 0; k < segments; k++)
+            {
+                Vector3 hint = o + Vector3.Up * (0.5f - (k + 0.5f) / segments); // upper faces look up, lower faces down
+                EmitTri(ringPts[k, i], ringPts[k, j], ringPts[k + 1, j], hint, rim, rim, rim);
+                EmitTri(ringPts[k, i], ringPts[k + 1, j], ringPts[k + 1, i], hint, rim, rim, rim);
+            }
         }
 
         var arrays = new Godot.Collections.Array();
