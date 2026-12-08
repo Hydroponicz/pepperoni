@@ -31,12 +31,11 @@ public partial class KitchenController : Node3D
 
     [ExportGroup("Hands")]
     [Export] public float HandRadius = 0.04f;
-    [Export] public float HandRate = 1.6f;      // 1/s expansion under the palm
+    [Export] public float HandPressSpeed = 0.06f; // m/s the palm sinks into the dough
     [Export] public float HandGap = 0.0045f;    // hands can't press thinner than this
     [ExportGroup("Rolling pin")]
     [Export] public float PinHalfLength = 0.2f;
-    [Export] public float PinHalfWidth = 0.02f;
-    [Export] public float PinStrength = 0.8f;   // 1 = reaches the gap in a single pass
+    [Export(PropertyHint.Range, "0.05,0.6")] public float PinBite = 0.3f; // each pass makes the dough this much thinner
     [Export] public float PinGap = 0.003f;
     [Export] public float PinRadius = 0.022f;
     [ExportGroup("Other tools")]
@@ -219,7 +218,7 @@ public partial class KitchenController : Node3D
         switch (_tool)
         {
             case Tool.Dough:
-                if (lmb) Pizza.Dough.Press(_cursor, HandRadius, HandRate, HandGap, dt, move / dt);
+                if (lmb) Pizza.Dough.Press(_cursor, HandRadius, HandPressSpeed, HandGap, dt);
                 else if (rmb)
                 {
                     if (move.Length() > 0.0003f)
@@ -228,8 +227,11 @@ public partial class KitchenController : Node3D
                         if (m.Dot(_rollDir) < 0f) m = -m; // a pin is a line: direction sign doesn't matter
                         _rollDir = _rollDir.Lerp(m, 0.35f).Normalized();
                     }
-                    _pinSpeed = Mathf.Abs(move.Dot(_rollDir)) / dt;
-                    Pizza.Dough.Roll(_cursor, _rollDir, _pinSpeed, PinHalfLength, PinHalfWidth, PinGap, PinStrength, dt);
+                    float push = move.Dot(_rollDir);
+                    _pinSpeed = Mathf.Abs(push) / dt;
+                    // A pin only works while it rolls; it climbs onto the dough it is pushed toward.
+                    if (Mathf.Abs(push) > 0.0001f)
+                        Pizza.Dough.Roll(_cursor, _rollDir * Mathf.Sign(push), PinHalfLength, PinRadius, PinGap, PinBite);
                     _pinSpin += move.Dot(_rollDir) / PinRadius;
                 }
                 break;

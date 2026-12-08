@@ -53,15 +53,15 @@ The dough locks once sauce or toppings go on it.
 
 | System | File | Model |
 |---|---|---|
-| Dough | `scripts/Pizza/DoughSim.cs` | Starts as a dough ball. A thickness **height field** on the pizza grid. Hands and the pin don't push points around; they create a smooth **squeeze flow** and the dough is carried along by it (conservative upwind advection), so volume is exactly conserved and the edge can't spike or tear. The palm thins the middle and the flow fades past the hand, which piles dough into a **cornicione**; moving while pressing drags dough along. The pin squeezes its strip toward the pin gap in proportion to rolling speed, with a little bow wave in front. Gluten springs back ~10% and then relaxes; too-steep dough sags. Meshed with marching squares for a smooth, low-poly outline. |
+| Dough | `scripts/Pizza/DoughSim.cs` | Starts as a dough ball. A thickness **height field** on the pizza grid; dough is a stiff paste that keeps its shape until something presses it. Tools are solid surfaces: the **palm** sinks in and the dough under it flows out sideways (a smooth pressure-driven flow) and piles into a **cornicione** around the hand. The **rolling pin** presses its strip about a third thinner per pass (with a little gluten springback), and the squeezed-out dough makes the sheet longer at both ends, so it grows in the rolling direction like real dough. Small ripples even out and surface tension keeps the outline smooth. Volume is exactly conserved; marching-squares mesh. |
 | Sauce | `scripts/Pizza/SauceLayer.cs` | Fluid height field (mm per cell). The ladle drags sauce along and pushes the excess outward, which gives the satisfying spiral spread. The crust edge holds it in. Shown through a float texture in `dough.gdshader`. |
 | Cheese | `scripts/Pizza/CheeseLayer.cs` | Thousands of cheap MultiMesh shreds with air drag that land on the real surface height and **pile up**. They melt, spread and brown in the oven. |
 | Toppings | `scripts/Pizza/Topping*.cs` | Jolt rigid bodies with "feel" layers: sauce stickiness, roll-to-flat torque, squash on impact, freeze when settled. In the oven they shrink, brown, ride up with the rising crust, and pepperoni **cups**. |
 | Bake | `scripts/Pizza/Pizza.cs` | One 0→1 value drives oven spring (rim puffs), browning, leopard spots, cheese melt, pepperoni cupping and an oven glow. |
 
 Everything uses real-world units (meters, kg). The tuning knobs are `[Export]`ed
-on each node; the most useful ones are `HandRate`, `HandGap`, `PinStrength`, `PinGap` (KitchenController), `ElasticReturn`,
-`GlutenRelax`, `SlumpRate`, `HandDrag` (DoughSim) and `PressureSpread` (SauceLayer).
+on each node; the most useful ones are `HandPressSpeed`, `HandGap`, `PinBite`, `PinGap` (KitchenController),
+`Springback`, `RimSlope`, `LateralSpread`, `Leveling`, `EdgeTension` (DoughSim) and `PressureSpread` (SauceLayer).
 
 ## Art
 
