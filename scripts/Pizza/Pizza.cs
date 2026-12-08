@@ -9,7 +9,7 @@ namespace Pepperoni;
 /// </summary>
 public partial class Pizza : Node3D
 {
-    [Export] public int GridResolution = 128;
+    [Export] public int GridResolution = 160; // ~2.75 mm cells: shared by dough, sauce and cheese
     [Export] public float GridExtent = 0.22f; // meters from center to grid edge (44 cm square)
     [Export] public float BakeSeconds = 7f;   // a real Neapolitan bake is ~90 s; cozy-time is faster
 

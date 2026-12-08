@@ -53,15 +53,15 @@ The dough locks once sauce or toppings go on it.
 
 | System | File | Model |
 |---|---|---|
-| Dough | `scripts/Pizza/DoughSim.cs` | Starts as a dough ball. 2D triangle mesh; each triangle holds a fixed **volume**, so thickness = volume ÷ area. Hands spread the dough evenly and it piles up at the edge into a **real cornicione**. The rolling pin thins it to the pin gap. Gluten springs back and slowly relaxes; thick dough slumps. Position-based solver, so it can't explode. |
+| Dough | `scripts/Pizza/DoughSim.cs` | Starts as a dough ball. A thickness **height field** on the pizza grid. Hands and the pin don't push points around; they create a smooth **squeeze flow** and the dough is carried along by it (conservative upwind advection), so volume is exactly conserved and the edge can't spike or tear. The palm thins the middle and the flow fades past the hand, which piles dough into a **cornicione**; moving while pressing drags dough along. The pin squeezes its strip toward the pin gap in proportion to rolling speed, with a little bow wave in front. Gluten springs back ~10% and then relaxes; too-steep dough sags. Meshed with marching squares for a smooth, low-poly outline. |
 | Sauce | `scripts/Pizza/SauceLayer.cs` | Fluid height field (mm per cell). The ladle drags sauce along and pushes the excess outward, which gives the satisfying spiral spread. The crust edge holds it in. Shown through a float texture in `dough.gdshader`. |
 | Cheese | `scripts/Pizza/CheeseLayer.cs` | Thousands of cheap MultiMesh shreds with air drag that land on the real surface height and **pile up**. They melt, spread and brown in the oven. |
 | Toppings | `scripts/Pizza/Topping*.cs` | Jolt rigid bodies with "feel" layers: sauce stickiness, roll-to-flat torque, squash on impact, freeze when settled. In the oven they shrink, brown, ride up with the rising crust, and pepperoni **cups**. |
 | Bake | `scripts/Pizza/Pizza.cs` | One 0→1 value drives oven spring (rim puffs), browning, leopard spots, cheese melt, pepperoni cupping and an oven glow. |
 
 Everything uses real-world units (meters, kg). The tuning knobs are `[Export]`ed
-on each node; the most useful ones are `HandRate`, `PinStrength`, `ElasticReturn`, `BallRelaxRate`,
-`GlutenRelax` and `PressureSpread`.
+on each node; the most useful ones are `HandRate`, `HandGap`, `PinStrength`, `PinGap` (KitchenController), `ElasticReturn`,
+`GlutenRelax`, `SlumpRate`, `HandDrag` (DoughSim) and `PressureSpread` (SauceLayer).
 
 ## Art
 

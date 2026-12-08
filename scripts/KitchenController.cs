@@ -219,7 +219,7 @@ public partial class KitchenController : Node3D
         switch (_tool)
         {
             case Tool.Dough:
-                if (lmb) Pizza.Dough.Press(_cursor, HandRadius, HandRate, HandGap, dt);
+                if (lmb) Pizza.Dough.Press(_cursor, HandRadius, HandRate, HandGap, dt, move / dt);
                 else if (rmb)
                 {
                     if (move.Length() > 0.0003f)

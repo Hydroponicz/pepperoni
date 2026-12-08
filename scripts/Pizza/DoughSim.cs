@@ -5,41 +5,47 @@ using System.Collections.Generic;
 namespace Pepperoni;
 
 /// <summary>
-/// Plastic, volume-conserving dough.
+/// Dough as a flowing, volume-conserving thickness field.
 ///
-/// The dough is a 2D triangle mesh lying on the board. Every triangle owns a
-/// fixed VOLUME of dough, so its thickness is simply volume / area: stretch a
-/// triangle and it gets thinner, squash it and it gets thicker. Nothing else
-/// has to "know" about thickness, so the realistic behaviour emerges:
-///   * pressing the middle pushes dough outward and a puffy rim (cornicione) forms
-///   * a rolling pin thins dough down to the pin's gap and no further
-///   * gluten springs back a little when you let go, then relaxes over time
-///   * very thick areas slowly slump, so the dough never stacks up unrealistically
-///
-/// It is solved with position-based dynamics (quasi-static, no momentum), so it
-/// can't explode, however hard the player pushes. Internally everything is in
-/// centimeters, which keeps the tuning numbers readable.
+/// The dough is a height map on the pizza grid (h = thickness in cm per cell).
+/// Tools don't move points around; they create a smooth *flow* in the dough and
+/// the thickness is carried along by that flow (conservative upwind advection),
+/// so dough is never created or lost and the surface stays smooth: no spikes,
+/// no tearing triangles. This is how real dough behaves under a hand or a pin
+/// (it's a squeeze flow):
+///   * Hands: dough under the palm thins evenly and flows outward; the flow slows
+///     past the edge of the hand, so dough piles into a rim, the start of a crust.
+///     Moving while pressing drags dough along with the hand.
+///   * Rolling pin: the strip under the pin is squeezed toward the pin height in
+///     proportion to how fast you roll; dough flows out in front and behind as a
+///     little bow wave that the pin then rolls over.
+///   * Gluten: ~10% of each push springs back, then it relaxes into the new shape.
+///   * Weight: bumps steeper than the dough can hold slowly sag. The edge only
+///     creeps outward on its own if it is very tall (a resting dough ball).
+/// The surface is meshed with marching squares, so the outline is smooth.
 /// </summary>
 public partial class DoughSim : Node3D
 {
     public const string SurfaceGroup = "pizza_surface";
 
     [ExportGroup("Dough ball")]
-    [Export] public float BallRadiusCm = 4f;   // radius of the dough ball at its widest
+    [Export] public float BallRadiusCm = 4.5f;
     [Export] public float DoughVolumeCm3 = 260f; // ~250 g ball, a Neapolitan-sized pizza
-    [Export(PropertyHint.Range, "4,24")] public int Rings = 14; // mesh resolution; 14 ≈ 630 vertices
-    [Export(PropertyHint.Range, "0,0.3")] public float Lumpiness = 0.07f;
+    [Export(PropertyHint.Range, "0,0.3")] public float Lumpiness = 0.05f;
 
     [ExportGroup("Material behaviour")]
-    [Export] public float MinThicknessCm = 0.18f;   // can't go thinner than this (it would tear)
-    [Export] public float SlumpThicknessCm = 1.5f;  // above this, dough slowly flows outward under its own weight
-    [Export] public float SlumpRate = 0.3f;         // 1/s: how fast over-thick flattened dough spreads
-    [Export] public float BallRelaxRate = 0.004f;   // 1/s: an untouched ball sags very slowly, like real resting dough
-    [Export] public float MaxThicknessCm = 2.2f;    // squashed dough (e.g. the rim) can't pile higher than this
-    [Export] public float ElasticReturn = 0.5f;     // 1/s: how fast stretched gluten pulls back
-    [Export] public float GlutenRelax = 4.0f;       // 1/s: how fast a stretch becomes permanent
-    [Export] public float EdgeSmoothing = 0.6f;     // 1/s: surface tension that keeps the outline round
-    [Export(PropertyHint.Range, "1,10")] public int AreaIterations = 4;
+    [Export] public float MinThicknessCm = 0.2f;  // nothing can press it thinner than this
+    [Export] public float ElasticReturn = 0.5f;   // 1/s: how fast stretched gluten pulls back
+    [Export] public float GlutenRelax = 4.0f;     // 1/s: how fast a stretch becomes permanent
+    [Export] public float SlumpRate = 0.6f;       // 1/s: how fast too-steep dough sags
+    [Export] public float SlumpYield = 0.8f;      // steepest slope (cm per cm) dough holds on its own
+    [Export] public float EdgeHoldCm = 2.5f;      // edges thinner than this don't creep outward
+    [Export(PropertyHint.Range, "0,1")] public float HandDrag = 0.35f; // how much dough follows a moving hand
+
+    [ExportGroup("Look")]
+    [Export(PropertyHint.Range, "1,4")] public int MeshStride = 2; // 2 = ~5.5 mm facets, nicely low-poly
+    [Export] public float EdgeIsoCm = 0.08f;      // thinner than this counts as bare board
+    [Export] public float CrustWidthCm = 1.4f;
 
     [ExportGroup("Oven")]
     [Export] public float OvenSpringCenter = 0.25f; // relative rise under the toppings
@@ -50,38 +56,41 @@ public partial class DoughSim : Node3D
     public float[] HeightField { get; private set; }
     public bool Locked { get; private set; }
 
-    // --- simulation state (cm, sim-space X = local X, sim-space Y = local Z) ---
-    private Vector2[] _p, _prev;
-    private int[] _tri;          // 3 vertex indices per triangle, all CCW (positive signed area)
-    private float[] _vol;        // dough volume per triangle (cm^3)
-    private float[] _tMax;       // per-triangle thickness cap: starts at the ball's height, tightens as dough is flattened
-    private float[] _vertThick;  // area-weighted thickness per vertex (cm)
-    private float[] _vertWeight;
-    private int[] _ea, _eb;      // edges
-    private float[] _erest;      // plastic rest lengths
-    private int[] _loop;         // boundary vertices, in order
-    private int[] _innerOf;      // for each boundary vertex, its neighbour one ring in
-    private float[] _crust;      // 0 in the middle, 1 at the rim
-    private int[] _ringOf;
-    private float _bake;
-    private bool _meshDirty = true, _shapeDirty = true;
-    private float _shapeTimer;
+    public float DiameterCm { get; private set; }
+    public float CenterThicknessMm { get; private set; }
+    public float RimThicknessMm { get; private set; }
+    /// <summary>1 = perfect circle, lower = oval or lumpy.</summary>
+    public float Roundness { get; private set; }
 
-    // --- rendering / collision ---
+    private int N;
+    private float _cell;                 // cell size in cm
+    private float[] _h, _rest, _dh, _dist, _crust;
+    private int _bx0, _by0, _bx1, _by1;  // bounding box of the dough (cells), with margin
+    private float _bake;
+    private bool _dirty = true;
+    private float _meshTimer;
+    private (float, float, float, float, float)? _defaults;
+
     private MeshInstance3D _meshInstance;
     private readonly ArrayMesh _mesh = new();
     private ConcavePolygonShape3D _shape;
-    private readonly List<Vector3> _verts = new(4096);
-    private readonly List<Vector3> _normals = new(4096);
-    private readonly List<Color> _colors = new(4096);
+    private readonly List<Vector3> _verts = new(16384);
+    private readonly List<Vector3> _normals = new(16384);
+    private readonly List<Color> _colors = new(16384);
 
     public override void _Ready()
     {
+        N = Grid.Size;
+        _cell = Grid.CellSize * 100f;
         HeightField = new float[Grid.Count];
+        _h = new float[Grid.Count];
+        _rest = new float[Grid.Count];
+        _dh = new float[Grid.Count];
+        _dist = new float[Grid.Count];
+        _crust = new float[Grid.Count];
 
         _meshInstance = new MeshInstance3D { Name = "DoughMesh", Mesh = _mesh };
         AddChild(_meshInstance);
-
         var body = new StaticBody3D { Name = "DoughBody" };
         body.AddToGroup(SurfaceGroup);
         _shape = new ConcavePolygonShape3D { BackfaceCollision = true };
@@ -105,134 +114,20 @@ public partial class DoughSim : Node3D
     {
         if (Locked) return;
         Locked = true;
-        RebuildMesh();
-        RebuildCollisionAndHeights();
+        RebuildAll(withCollision: true);
     }
 
     /// <summary>0..1. Puffs the crust up (oven spring). Only changes rendering + height field.</summary>
     public void SetBake(float bake)
     {
         _bake = bake;
-        RebuildMesh();
-        RasterHeights();
-    }
-
-    public override void _PhysicsProcess(double delta)
-    {
-        float dt = (float)delta;
-        if (!Locked)
-        {
-            Solve(dt);
-            _shapeTimer -= dt;
-            if (_shapeDirty && _shapeTimer <= 0f)
-            {
-                RebuildMesh();
-                RebuildCollisionAndHeights();
-                _shapeDirty = false;
-                _shapeTimer = 0.2f; // collision rebuilds are throttled while shaping
-            }
-        }
-        if (_meshDirty) RebuildMesh();
-    }
-
-    // ------------------------------------------------------------------
-    // Tools. All positions are pizza-local meters.
-    // ------------------------------------------------------------------
-
-    /// <summary>
-    /// Palm / fingertip press. Inside the footprint the dough expands uniformly
-    /// (so it thins evenly), and the expansion fades out at the edge of the hand,
-    /// which piles dough up into a ring just like real hand-stretching.
-    /// </summary>
-    public void Press(Vector2 centerM, float radiusM, float rate, float gapM, float dt)
-    {
-        if (Locked) return;
-        Vector2 c = centerM * 100f;
-        float r = radiusM * 100f, gap = gapM * 100f;
-        for (int v = 0; v < _p.Length; v++)
-        {
-            Vector2 d = _p[v] - c;
-            float dist = d.Length();
-            if (dist >= r) continue;
-            float w = 1f - dist / r;
-            w = w * w * (3f - 2f * w);
-            _p[v] += d * (rate * dt * w * Squeeze(v, gap));
-        }
-    }
-
-    /// <summary>
-    /// Rolling pin. As the pin travels, dough in its contact strip is squeezed
-    /// down to the pin gap: material is stretched along the roll direction by
-    /// exactly the ratio thickness / gap over one pass, so faster, longer
-    /// strokes roll more dough, and a stationary pin does nothing (like a real one).
-    /// </summary>
-    public void Roll(Vector2 centerM, Vector2 rollDir, float pinSpeedMps, float halfLengthM, float halfWidthM, float gapM, float strength, float dt)
-    {
-        if (Locked || rollDir.LengthSquared() < 1e-8f || pinSpeedMps <= 1e-4f) return;
-        rollDir = rollDir.Normalized();
-        Vector2 axis = new(-rollDir.Y, rollDir.X);
-        Vector2 c = centerM * 100f;
-        float hl = halfLengthM * 100f, hw = halfWidthM * 100f, gap = gapM * 100f;
-        float speedCm = pinSpeedMps * 100f;
-        for (int v = 0; v < _p.Length; v++)
-        {
-            Vector2 d = _p[v] - c;
-            float across = d.Dot(rollDir), along = d.Dot(axis);
-            if (Mathf.Abs(across) >= hw || Mathf.Abs(along) >= hl) continue;
-            float t = _vertThick[v];
-            if (t <= gap) continue;
-            float w = 1f - (across / hw) * (across / hw);
-            float wEnd = Mathf.Clamp((hl - Mathf.Abs(along)) / (0.15f * hl), 0f, 1f);
-            // Strain rate needed to reach t/gap over the time the pin takes to cross this point.
-            float k = Mathf.Min(strength * Mathf.Log(t / gap) * speedCm / (2f * hw), 30f) * w * wEnd * dt;
-            _p[v] += rollDir * (across * k) + axis * (along * k * 0.1f);
-        }
-    }
-
-    // How much a tool can still squash this spot: 1 when thick, 0 once at the gap.
-    private float Squeeze(int v, float gapCm)
-    {
-        float t = _vertThick[v];
-        return t <= gapCm ? 0f : Mathf.Clamp((t - gapCm) / t, 0f, 1f);
-    }
-
-    // ------------------------------------------------------------------
-    // Stats for the HUD / scoring
-    // ------------------------------------------------------------------
-
-    public float DiameterCm
-    {
-        get
-        {
-            Vector2 centroid = Vector2.Zero;
-            foreach (int v in _loop) centroid += _p[v];
-            centroid /= _loop.Length;
-            float sum = 0f;
-            foreach (int v in _loop) sum += (_p[v] - centroid).Length();
-            return 2f * sum / _loop.Length;
-        }
-    }
-
-    /// <summary>1 = perfect circle, lower = oval or lumpy.</summary>
-    public float Roundness
-    {
-        get
-        {
-            Vector2 centroid = Vector2.Zero;
-            foreach (int v in _loop) centroid += _p[v];
-            centroid /= _loop.Length;
-            float mean = 0f, sq = 0f;
-            foreach (int v in _loop) { float r = (_p[v] - centroid).Length(); mean += r; sq += r * r; }
-            mean /= _loop.Length;
-            float std = Mathf.Sqrt(Mathf.Max(sq / _loop.Length - mean * mean, 0f));
-            return Mathf.Clamp(1f - std / Mathf.Max(mean, 1e-3f) * 5f, 0f, 1f);
-        }
+        RebuildAll(withCollision: false);
     }
 
     /// <summary>
     /// Sets how this dough ball handles, from how it was made:
-    /// hydration (wetter = softer, stretchier, puffier crust), kneading (less = weak, tears
-    /// sooner) and proofing (under = springy and fights back; over = slack, tears, flat crust).
+    /// hydration (wetter = softer, flows more, puffier crust), kneading (less = weak, can't
+    /// be pressed as thin) and proofing (under = springy and fights back; over = slack, flat crust).
     /// </summary>
     public void ApplyCharacter(float hydration, float knead, float proof)
     {
@@ -249,354 +144,407 @@ public partial class DoughSim : Node3D
         OvenSpringCenter = center * spring;
     }
 
-    private (float, float, float, float, float)? _defaults;
-
-    /// <summary>Average thickness of the middle (non-crust) part, in mm.</summary>
-    public float CenterThicknessMm
+    public override void _PhysicsProcess(double delta)
     {
-        get
+        if (Locked) return;
+        float dt = (float)delta;
+        Relax(dt);
+        _meshTimer -= dt;
+        if (_dirty && _meshTimer <= 0f)
         {
-            float vol = 0f, area = 0f;
-            for (int t = 0; t < _vol.Length; t++)
-            {
-                int a = _tri[t * 3], b = _tri[t * 3 + 1], c = _tri[t * 3 + 2];
-                if (_crust[a] + _crust[b] + _crust[c] > 0f) continue;
-                vol += _vol[t];
-                area += Mathf.Max(Area(t), 1e-6f);
-            }
-            return area > 0f ? vol / area * 10f : 0f;
-        }
-    }
-
-    public float RimThicknessMm
-    {
-        get
-        {
-            float s = 0f;
-            foreach (int v in _loop) s += _vertThick[v];
-            return s / _loop.Length * 10f;
+            RebuildAll(withCollision: false);
+            _meshTimer = 1f / 30f; // the mesh doesn't need to update at physics rate
         }
     }
 
     // ------------------------------------------------------------------
-    // Construction
+    // Tools (positions in pizza-local meters)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Palm press. Dough under the hand thins evenly and flows outward; the flow
+    /// fades out past the hand, so dough piles up into a rim there. If the hand is
+    /// moving (<paramref name="handVelocityM"/>, m/s), dough under it is dragged along.
+    /// </summary>
+    public void Press(Vector2 centerM, float radiusM, float rate, float gapM, float dt, Vector2 handVelocityM = default)
+    {
+        if (Locked) return;
+        Vector2 c = centerM * 100f;
+        float r = radiusM * 100f, gap = Mathf.Max(gapM * 100f, MinThicknessCm);
+        float inner = r * 0.7f, reach = r * 1.6f;
+
+        // How much there is to squash under the palm.
+        float sum = 0f;
+        int count = 0;
+        ForCellsInBox(c, inner, (i, p) =>
+        {
+            if (_h[i] < EdgeIsoCm || (p - c).LengthSquared() > inner * inner) return;
+            sum += _h[i];
+            count++;
+        });
+        if (count == 0) return;
+        float avg = sum / count;
+        float k = rate * Mathf.Clamp((avg - gap) / avg, 0f, 1f);
+        Vector2 drag = handVelocityM * 100f * HandDrag;
+
+        Advect(c, reach, reach, (p, hFace) =>
+        {
+            Vector2 d = p - c;
+            float dist = d.Length();
+            if (dist >= reach) return Vector2.Zero;
+            float w = dist < inner ? 1f : 1f - Mathf.SmoothStep(0f, 1f, (dist - inner) / (reach - inner));
+            // Under the palm, dough that is already as thin as it can go stays put.
+            float give = dist < r ? Mathf.SmoothStep(gap, gap * 1.6f, hFace) : 1f;
+            float under = dist < r ? 1f : w;
+            return d * (k * w * give) + drag * under;
+        }, dt);
+    }
+
+    /// <summary>
+    /// Rolling pin along <paramref name="rollDir"/>. Dough in the contact strip is
+    /// stretched just enough that one pass at this speed takes it down to the pin
+    /// gap (scaled by <paramref name="strength"/>). A stationary pin does nothing.
+    /// </summary>
+    public void Roll(Vector2 centerM, Vector2 rollDir, float pinSpeedMps, float halfLengthM, float halfWidthM, float gapM, float strength, float dt)
+    {
+        if (Locked || rollDir.LengthSquared() < 1e-8f || pinSpeedMps <= 1e-4f) return;
+        rollDir = rollDir.Normalized();
+        Vector2 axis = new(-rollDir.Y, rollDir.X);
+        Vector2 c = centerM * 100f;
+        float hl = halfLengthM * 100f, hw = halfWidthM * 100f;
+        float reach = hw * 2.5f; // the bow wave in front of / behind the pin
+        float gap = Mathf.Max(gapM * 100f, MinThicknessCm);
+        float speed = pinSpeedMps * 100f;
+
+        Advect(c, hl + reach, hl + reach, (p, hFace) =>
+        {
+            Vector2 d = p - c;
+            float across = d.Dot(rollDir), along = d.Dot(axis);
+            float a = Mathf.Abs(across);
+            if (a >= reach || Mathf.Abs(along) >= hl) return Vector2.Zero;
+            float wEnd = Mathf.Clamp((hl - Mathf.Abs(along)) / (0.15f * hl), 0f, 1f);
+            // Strain rate needed to reach the gap over the time the pin takes to cross this spot.
+            float k = Mathf.Min(strength * Mathf.Log(Mathf.Max(hFace, gap) / gap) * speed / (2f * hw), 25f);
+            if (a < hw) return rollDir * (across * k * wEnd);
+            float fade = 1f - Mathf.SmoothStep(0f, 1f, (a - hw) / (reach - hw));
+            return rollDir * (Mathf.Sign(across) * hw * k * wEnd * fade);
+        }, dt);
+    }
+
+    // ------------------------------------------------------------------
+    // Simulation
     // ------------------------------------------------------------------
 
     private void Build()
     {
+        Array.Clear(_h);
         var rng = new RandomNumberGenerator();
         rng.Randomize();
-        float spacing = BallRadiusCm / Rings;
-
-        // Concentric rings with 6k vertices each: a hexagon-like disc with
-        // near-equilateral triangles everywhere and a clean, ordered boundary.
-        var pts = new List<Vector2> { Vector2.Zero };
-        var ringOf = new List<int> { 0 };
-        var rings = new List<int[]> { new[] { 0 } };
-        for (int k = 1; k <= Rings; k++)
-        {
-            int n = 6 * k;
-            var idx = new int[n];
-            for (int i = 0; i < n; i++)
-            {
-                float ang = Mathf.Tau * i / n;
-                float r = k * spacing;
-                if (k < Rings) // organic jitter, but keep the outline round
-                {
-                    r += rng.RandfRange(-0.12f, 0.12f) * spacing;
-                    ang += rng.RandfRange(-0.25f, 0.25f) / n;
-                }
-                idx[i] = pts.Count;
-                pts.Add(new Vector2(Mathf.Cos(ang), Mathf.Sin(ang)) * r);
-                ringOf.Add(k);
-            }
-            rings.Add(idx);
-        }
-
-        var tris = new List<int>();
-        for (int i = 0; i < 6; i++) tris.AddRange(new[] { 0, rings[1][i], rings[1][(i + 1) % 6] });
-        for (int k = 2; k <= Rings; k++) Zip(rings[k - 1], rings[k], tris);
-
-        _p = pts.ToArray();
-        _prev = new Vector2[_p.Length];
-        _ringOf = ringOf.ToArray();
-        _tri = tris.ToArray();
-        _loop = rings[Rings];
-        _innerOf = new int[_loop.Length];
-        int[] innerRing = rings[Rings - 1];
-        for (int i = 0; i < _loop.Length; i++)
-            _innerOf[i] = innerRing[Mathf.RoundToInt(i * (float)innerRing.Length / _loop.Length) % innerRing.Length];
-
-        int triCount = _tri.Length / 3;
-        for (int t = 0; t < triCount; t++) // make every triangle CCW
-            if (Area(t) < 0f) (_tri[t * 3 + 1], _tri[t * 3 + 2]) = (_tri[t * 3 + 2], _tri[t * 3 + 1]);
-
-        // Volume per triangle: a domed dough ball with gentle lumps.
-        _vol = new float[triCount];
         float s1 = rng.RandfRange(0f, 10f), s2 = rng.RandfRange(0f, 10f), s3 = rng.RandfRange(0f, 10f);
+        float R = BallRadiusCm;
+        // A dome whose side view is a half-ellipse: reads as a dough ball sitting on the board.
+        float H = 3f * DoughVolumeCm3 / (2f * Mathf.Pi * R * R);
         float total = 0f;
-        for (int t = 0; t < triCount; t++)
-        {
-            Vector2 c = (_p[_tri[t * 3]] + _p[_tri[t * 3 + 1]] + _p[_tri[t * 3 + 2]]) / 3f;
-            float rr = Mathf.Clamp(c.Length() / BallRadiusCm, 0f, 1f);
-            float dome = 0.45f + 0.55f * Mathf.Sqrt(1f - rr * rr); // upper half of a ball; the rim mesh draws the underside
-            float lump = Mathf.Sin(c.X * 0.9f + s1) * Mathf.Sin(c.Y * 0.7f + s2) * 0.6f
-                       + Mathf.Sin(c.X * 2.1f - c.Y * 1.7f + s3) * 0.4f;
-            _vol[t] = Area(t) * dome * (1f + Lumpiness * lump);
-            total += _vol[t];
-        }
-        float scale = DoughVolumeCm3 / total;
-        for (int t = 0; t < triCount; t++) _vol[t] *= scale;
-        _tMax = new float[triCount];
-        for (int t = 0; t < triCount; t++)
-            _tMax[t] = Mathf.Max(MaxThicknessCm, _vol[t] / Area(t) * 1.05f);
-
-        // Unique edges with plastic rest lengths.
-        var seen = new HashSet<long>();
-        var ea = new List<int>();
-        var eb = new List<int>();
-        for (int t = 0; t < triCount; t++)
-            for (int e = 0; e < 3; e++)
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++)
             {
-                int a = _tri[t * 3 + e], b = _tri[t * 3 + (e + 1) % 3];
-                long key = (long)Math.Min(a, b) << 32 | (uint)Math.Max(a, b);
-                if (!seen.Add(key)) continue;
-                ea.Add(a);
-                eb.Add(b);
+                Vector2 p = CellCm(x, y);
+                float rr = p.Length() / R;
+                if (rr >= 1f) continue;
+                float lump = Mathf.Sin(p.X * 0.9f + s1) * Mathf.Sin(p.Y * 0.7f + s2) * 0.6f
+                           + Mathf.Sin(p.X * 2.1f - p.Y * 1.7f + s3) * 0.4f;
+                float h = H * Mathf.Sqrt(1f - rr * rr) * (1f + Lumpiness * lump);
+                _h[Grid.Index(x, y)] = h;
+                total += h;
             }
-        _ea = ea.ToArray();
-        _eb = eb.ToArray();
-        _erest = new float[_ea.Length];
-        for (int e = 0; e < _ea.Length; e++) _erest[e] = (_p[_eb[e]] - _p[_ea[e]]).Length();
-
-        _crust = new float[_p.Length];
-        for (int v = 0; v < _p.Length; v++)
-            _crust[v] = Mathf.Clamp((_ringOf[v] - (Rings - 3)) / 3f, 0f, 1f);
-
-        _vertThick = new float[_p.Length];
-        _vertWeight = new float[_p.Length];
-        UpdateThickness();
-
-        _meshDirty = _shapeDirty = true;
-        _shapeTimer = 0f;
-        RebuildMesh();
-        RebuildCollisionAndHeights();
+        float scale = DoughVolumeCm3 / (total * _cell * _cell);
+        for (int i = 0; i < _h.Length; i++) _h[i] *= scale;
+        Array.Copy(_h, _rest, _h.Length);
+        _bx0 = _by0 = 0;
+        _bx1 = _by1 = N - 1;
+        UpdateBounds();
+        RebuildAll(withCollision: true);
     }
 
-    // Stitch two concentric rings into a triangle strip, walking both by angle.
-    private static void Zip(int[] inner, int[] outer, List<int> tris)
+    private Vector2 CellCm(int x, int y) => Grid.CellCenter(x, y) * 100f;
+
+    /// <summary>
+    /// Conservative upwind advection of thickness by a velocity field (cm/s),
+    /// inside a box around <paramref name="c"/>. Each face moves dough from the
+    /// upwind cell to its neighbour, so mass is exactly conserved.
+    /// </summary>
+    private void Advect(Vector2 c, float halfX, float halfY, Func<Vector2, float, Vector2> velocity, float dt)
     {
-        int na = inner.Length, nb = outer.Length, a = 0, b = 0;
-        while (a < na || b < nb)
-        {
-            bool advanceOuter = b < nb && (a >= na || (b + 1) / (float)nb <= (a + 1) / (float)na);
-            if (advanceOuter)
+        float reach = Mathf.Max(halfX, halfY) + _cell;
+        Vector2 g0 = Grid.LocalToGrid((c - new Vector2(reach, reach)) * 0.01f);
+        Vector2 g1 = Grid.LocalToGrid((c + new Vector2(reach, reach)) * 0.01f);
+        int x0 = Math.Max(0, Mathf.FloorToInt(g0.X)), y0 = Math.Max(0, Mathf.FloorToInt(g0.Y));
+        int x1 = Math.Min(N - 1, Mathf.CeilToInt(g1.X)), y1 = Math.Min(N - 1, Mathf.CeilToInt(g1.Y));
+        if (x0 >= x1 || y0 >= y1) return;
+        float half = _cell * 0.5f;
+        const float maxOut = 0.24f; // at most 24% of a cell leaves through one face per step (4 faces < 100%)
+        bool moved = false;
+
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++)
             {
-                tris.AddRange(new[] { inner[a % na], outer[b % nb], outer[(b + 1) % nb] });
-                b++;
-            }
-            else
-            {
-                tris.AddRange(new[] { inner[a % na], outer[b % nb], inner[(a + 1) % na] });
-                a++;
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Solver
-    // ------------------------------------------------------------------
-
-    private void Solve(float dt)
-    {
-        Array.Copy(_p, _prev, _p.Length);
-
-        // 1. Gluten elasticity: edges pull gently back toward their rest length.
-        float kEdge = 1f - Mathf.Exp(-ElasticReturn * dt);
-        for (int e = 0; e < _ea.Length; e++)
-        {
-            Vector2 d = _p[_eb[e]] - _p[_ea[e]];
-            float len = d.Length();
-            if (len < 1e-6f) continue;
-            Vector2 corr = d * ((len - _erest[e]) / len * 0.5f * kEdge);
-            _p[_ea[e]] += corr;
-            _p[_eb[e]] -= corr;
-        }
-
-        // 2. Volume: thickness = volume / area must stay within [min, max];
-        //    above the slump thickness it flows outward slowly.
-        float kSlump = 1f - Mathf.Exp(-SlumpRate * dt);
-        int triCount = _vol.Length;
-        for (int it = 0; it < AreaIterations; it++)
-        {
-            for (int t = 0; t < triCount; t++)
-            {
-                float a = Area(t);
-                float aMin = _vol[t] / _tMax[t];
-                float aMax = _vol[t] / MinThicknessCm;
-                if (a < aMin) ProjectArea(t, a, aMin, 1f);
-                else if (a > aMax) ProjectArea(t, a, aMax, 1f);
-                else if (it == 0)
+                int i = Grid.Index(x, y);
+                Vector2 p = CellCm(x, y);
+                if (x < x1) // face to the right
                 {
-                    // Untouched ball dough rests at its own (tall) height; flattened dough slumps.
-                    float rest = _tMax[t] > MaxThicknessCm ? _tMax[t] / 1.05f : SlumpThicknessCm;
-                    float aSlump = _vol[t] / rest;
-                    if (a < aSlump) ProjectArea(t, a, aSlump, kSlump);
+                    int j = i + 1;
+                    if (_h[i] > 1e-5f || _h[j] > 1e-5f)
+                    {
+                        float u = velocity(p + new Vector2(half, 0f), 0.5f * (_h[i] + _h[j])).X;
+                        if (u != 0f) moved |= Flow(u > 0f ? i : j, u > 0f ? j : i, Mathf.Abs(u) * dt / _cell, maxOut);
+                    }
+                }
+                if (y < y1) // face below
+                {
+                    int j = i + N;
+                    if (_h[i] > 1e-5f || _h[j] > 1e-5f)
+                    {
+                        float v = velocity(p + new Vector2(0f, half), 0.5f * (_h[i] + _h[j])).Y;
+                        if (v != 0f) moved |= Flow(v > 0f ? i : j, v > 0f ? j : i, Mathf.Abs(v) * dt / _cell, maxOut);
+                    }
                 }
             }
-        }
 
-        // A ball may be tall, but once a spot has been flattened it can't
-        // re-stack higher than MaxThicknessCm (it spills sideways instead).
-        for (int t = 0; t < triCount; t++)
-        {
-            float relaxed = _tMax[t] - (_tMax[t] - MaxThicknessCm) * BallRelaxRate * dt;
-            _tMax[t] = Mathf.Min(relaxed, Mathf.Max(MaxThicknessCm, _vol[t] / Mathf.Max(Area(t), 1e-6f) * 1.05f));
-        }
-
-        // 3. Surface tension on the outline keeps the edge round and smooth.
-        float kSmooth = 1f - Mathf.Exp(-EdgeSmoothing * dt);
-        int n = _loop.Length;
-        Span<Vector2> moves = n <= 512 ? stackalloc Vector2[n] : new Vector2[n];
-        for (int i = 0; i < n; i++)
-        {
-            Vector2 mid = (_p[_loop[(i + n - 1) % n]] + _p[_loop[(i + 1) % n]]) * 0.5f;
-            moves[i] = (mid - _p[_loop[i]]) * kSmooth;
-        }
-        for (int i = 0; i < n; i++) _p[_loop[i]] += moves[i];
-
-        // 4. Plasticity: whatever stretch survives becomes the new normal.
-        float kCreep = 1f - Mathf.Exp(-GlutenRelax * dt);
-        for (int e = 0; e < _ea.Length; e++)
-        {
-            float len = (_p[_eb[e]] - _p[_ea[e]]).Length();
-            _erest[e] += (len - _erest[e]) * kCreep;
-        }
-
-        UpdateThickness();
-
-        float maxMove = 0f;
-        for (int v = 0; v < _p.Length; v++) maxMove = Mathf.Max(maxMove, (_p[v] - _prev[v]).LengthSquared());
-        if (maxMove > 1e-8f) _meshDirty = _shapeDirty = true;
-    }
-
-    private void ProjectArea(int t, float area, float target, float stiffness)
-    {
-        int ia = _tri[t * 3], ib = _tri[t * 3 + 1], ic = _tri[t * 3 + 2];
-        Vector2 a = _p[ia], b = _p[ib], c = _p[ic];
-        Vector2 ga = new(0.5f * (b.Y - c.Y), 0.5f * (c.X - b.X));
-        Vector2 gb = new(0.5f * (c.Y - a.Y), 0.5f * (a.X - c.X));
-        Vector2 gc = new(0.5f * (a.Y - b.Y), 0.5f * (b.X - a.X));
-        float denom = ga.LengthSquared() + gb.LengthSquared() + gc.LengthSquared();
-        if (denom < 1e-12f) return;
-        float lambda = (area - target) / denom * stiffness;
-        _p[ia] -= ga * lambda;
-        _p[ib] -= gb * lambda;
-        _p[ic] -= gc * lambda;
-    }
-
-    private float Area(int t)
-    {
-        Vector2 a = _p[_tri[t * 3]], b = _p[_tri[t * 3 + 1]], c = _p[_tri[t * 3 + 2]];
-        return 0.5f * ((b.X - a.X) * (c.Y - a.Y) - (c.X - a.X) * (b.Y - a.Y));
-    }
-
-    private void UpdateThickness()
-    {
-        Array.Clear(_vertThick);
-        Array.Clear(_vertWeight);
-        for (int t = 0; t < _vol.Length; t++)
-        {
-            float a = Mathf.Max(Area(t), 1e-6f);
-            float th = Mathf.Clamp(_vol[t] / a, MinThicknessCm * 0.5f, 25f); // no low cap here: an untouched ball is ~6 cm tall
-            for (int k = 0; k < 3; k++)
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++)
             {
-                int v = _tri[t * 3 + k];
-                _vertThick[v] += th * a;
-                _vertWeight[v] += a;
+                int i = Grid.Index(x, y);
+                _h[i] = Mathf.Max(0f, _h[i] + _dh[i]);
+                _dh[i] = 0f;
             }
-        }
-        for (int v = 0; v < _p.Length; v++)
-            _vertThick[v] = _vertWeight[v] > 1e-8f ? _vertThick[v] / _vertWeight[v] : MinThicknessCm;
+
+        if (!moved) return;
+        _dirty = true;
+        _bx0 = Math.Min(_bx0, x0); _by0 = Math.Min(_by0, y0);
+        _bx1 = Math.Max(_bx1, x1); _by1 = Math.Max(_by1, y1);
     }
 
-    private float HeightCm(int v)
+    private bool Flow(int from, int to, float fraction, float maxFraction)
     {
-        float puff = 1f + _bake * Mathf.Lerp(OvenSpringCenter, OvenSpringRim, _crust[v]);
-        return _vertThick[v] * puff;
+        float amount = Mathf.Min(fraction, maxFraction) * _h[from];
+        if (amount <= 1e-7f) return false;
+        _dh[from] -= amount;
+        _dh[to] += amount;
+        return true;
+    }
+
+    /// <summary>Gluten springback + gravity sag, every physics step while shaping.</summary>
+    private void Relax(float dt)
+    {
+        float maxChange = 0f;
+
+        // Sag: where dough is steeper than it can hold, the excess flows downhill.
+        float k = Mathf.Min(SlumpRate * dt, 1f) * 0.25f;
+        float yield = SlumpYield * _cell;
+        for (int y = _by0; y <= _by1; y++)
+            for (int x = _bx0; x <= _bx1; x++)
+            {
+                int i = Grid.Index(x, y);
+                if (x < _bx1) Sag(i, i + 1, yield, k);
+                if (y < _by1) Sag(i, i + N, yield, k);
+            }
+
+        // Gluten: pull back toward the remembered shape, while that memory relaxes.
+        float kE = 1f - Mathf.Exp(-ElasticReturn * dt);
+        float kC = 1f - Mathf.Exp(-GlutenRelax * dt);
+        for (int y = _by0; y <= _by1; y++)
+            for (int x = _bx0; x <= _bx1; x++)
+            {
+                int i = Grid.Index(x, y);
+                float h = Mathf.Max(0f, _h[i] + _dh[i]);
+                _dh[i] = 0f;
+                float diff = _rest[i] - h;
+                h += diff * kE;
+                _rest[i] += (h - _rest[i]) * kC;
+                maxChange = Mathf.Max(maxChange, Mathf.Abs(h - _h[i]));
+                _h[i] = h;
+            }
+
+        if (maxChange > 1e-5f) _dirty = true;
+    }
+
+    private void Sag(int a, int b, float yield, float k)
+    {
+        float ha = _h[a], hb = _h[b];
+        if (ha < EdgeIsoCm && hb < EdgeIsoCm) return;
+        int hi = ha >= hb ? a : b, lo = ha >= hb ? b : a;
+        float tall = _h[hi], low = _h[lo];
+        // Onto bare board only a tall edge spreads (a resting ball); a crust edge holds its shape.
+        float excess = low < EdgeIsoCm ? tall - EdgeHoldCm : (tall - low) - yield;
+        if (excess <= 0f) return;
+        float amount = excess * k;
+        _dh[hi] -= amount;
+        _dh[lo] += amount;
+    }
+
+    private void UpdateBounds()
+    {
+        int x0 = N, y0 = N, x1 = -1, y1 = -1;
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++)
+            {
+                if (_h[Grid.Index(x, y)] <= 1e-4f) continue;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        if (x1 < 0) { _bx0 = _by0 = 0; _bx1 = _by1 = 1; return; }
+        _bx0 = Math.Max(0, x0 - 3); _by0 = Math.Max(0, y0 - 3);
+        _bx1 = Math.Min(N - 1, x1 + 3); _by1 = Math.Min(N - 1, y1 + 3);
+    }
+
+    private void ForCellsInBox(Vector2 cCm, float radiusCm, Action<int, Vector2> fn)
+    {
+        Vector2 g0 = Grid.LocalToGrid((cCm - new Vector2(radiusCm, radiusCm)) * 0.01f);
+        Vector2 g1 = Grid.LocalToGrid((cCm + new Vector2(radiusCm, radiusCm)) * 0.01f);
+        int x0 = Math.Max(0, Mathf.FloorToInt(g0.X)), y0 = Math.Max(0, Mathf.FloorToInt(g0.Y));
+        int x1 = Math.Min(N - 1, Mathf.CeilToInt(g1.X)), y1 = Math.Min(N - 1, Mathf.CeilToInt(g1.Y));
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++)
+                fn(Grid.Index(x, y), CellCm(x, y));
     }
 
     // ------------------------------------------------------------------
-    // Mesh, collision, height field
+    // Derived data: crust, height field, stats, mesh, collision
     // ------------------------------------------------------------------
 
-    private static Vector3 SimToMesh(Vector2 pCm, float hCm) => new(pCm.X * 0.01f, hCm * 0.01f, pCm.Y * 0.01f);
+    private void RebuildAll(bool withCollision)
+    {
+        _dirty = false;
+        UpdateBounds();
+        UpdateCrustAndStats();
+        RebuildMesh();
+        if (withCollision) _shape.Data = _verts.ToArray();
+    }
 
+    private float Puff(float crust) => 1f + _bake * Mathf.Lerp(OvenSpringCenter, OvenSpringRim, crust);
+
+    private void UpdateCrustAndStats()
+    {
+        // Distance to the edge of the dough (two-pass chamfer), in cells.
+        const float big = 1e6f, diag = 1.41421f;
+        for (int i = 0; i < _h.Length; i++) _dist[i] = _h[i] >= EdgeIsoCm ? big : 0f;
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++)
+            {
+                int i = Grid.Index(x, y);
+                if (_dist[i] == 0f) continue;
+                float d = _dist[i];
+                d = Mathf.Min(d, DistAt(x - 1, y) + 1f);
+                d = Mathf.Min(d, DistAt(x, y - 1) + 1f);
+                d = Mathf.Min(d, DistAt(x - 1, y - 1) + diag);
+                d = Mathf.Min(d, DistAt(x + 1, y - 1) + diag);
+                _dist[i] = d;
+            }
+        for (int y = N - 1; y >= 0; y--)
+            for (int x = N - 1; x >= 0; x--)
+            {
+                int i = Grid.Index(x, y);
+                if (_dist[i] == 0f) continue;
+                float d = _dist[i];
+                d = Mathf.Min(d, DistAt(x + 1, y) + 1f);
+                d = Mathf.Min(d, DistAt(x, y + 1) + 1f);
+                d = Mathf.Min(d, DistAt(x + 1, y + 1) + diag);
+                d = Mathf.Min(d, DistAt(x - 1, y + 1) + diag);
+                _dist[i] = d;
+            }
+
+        int cells = 0, centerCells = 0, rimCells = 0;
+        float centerSum = 0f, rimSum = 0f;
+        Vector2 centroid = Vector2.Zero;
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++)
+            {
+                int i = Grid.Index(x, y);
+                float edgeCm = _dist[i] * _cell;
+                _crust[i] = _dist[i] > 0f ? 1f - Mathf.SmoothStep(0f, CrustWidthCm, edgeCm) : 0f;
+                bool dough = _h[i] >= EdgeIsoCm;
+                HeightField[i] = dough ? _h[i] * Puff(_crust[i]) * 0.01f : 0f;
+                if (!dough) continue;
+                cells++;
+                centroid += CellCm(x, y);
+                if (edgeCm > CrustWidthCm) { centerSum += _h[i]; centerCells++; }
+                else if (edgeCm > 0.3f) { rimSum += _h[i]; rimCells++; }
+            }
+
+        if (cells == 0) { DiameterCm = CenterThicknessMm = RimThicknessMm = Roundness = 0f; return; }
+        float area = cells * _cell * _cell;
+        DiameterCm = 2f * Mathf.Sqrt(area / Mathf.Pi);
+        CenterThicknessMm = (centerCells > 0 ? centerSum / centerCells : DoughVolumeCm3 / area) * 10f;
+        RimThicknessMm = rimCells > 0 ? rimSum / rimCells * 10f : 0f;
+
+        // Roundness from how much the edge's distance to the centre varies.
+        centroid /= cells;
+        float mean = 0f, sq = 0f;
+        int edge = 0;
+        for (int y = _by0; y <= _by1; y++)
+            for (int x = _bx0; x <= _bx1; x++)
+            {
+                int i = Grid.Index(x, y);
+                if (_dist[i] <= 0f || _dist[i] > 1.01f) continue; // edge cells only
+                float r = (CellCm(x, y) - centroid).Length();
+                mean += r;
+                sq += r * r;
+                edge++;
+            }
+        if (edge == 0) { Roundness = 1f; return; }
+        mean /= edge;
+        float std = Mathf.Sqrt(Mathf.Max(sq / edge - mean * mean, 0f));
+        Roundness = Mathf.Clamp(1f - std / Mathf.Max(mean, 1e-3f) * 5f, 0f, 1f);
+    }
+
+    private float DistAt(int x, int y) => Grid.InBounds(x, y) ? _dist[Grid.Index(x, y)] : 0f;
+
+    private struct Corner
+    {
+        public Vector2 P;    // cm
+        public float F;      // raw thickness, for finding the edge
+        public float H;      // displayed height, cm
+        public float Crust;
+    }
+
+    // Marching-squares mesh: every quad is clipped to where the dough is at least
+    // EdgeIsoCm thick, with edge points interpolated, so the outline is smooth.
     private void RebuildMesh()
     {
-        _meshDirty = false;
         _verts.Clear();
         _normals.Clear();
         _colors.Clear();
+        int s = Math.Max(1, MeshStride);
+        int vx0 = Math.Max(0, (_bx0 / s - 1) * s), vy0 = Math.Max(0, (_by0 / s - 1) * s);
+        int vx1 = Math.Min(N, (_bx1 / s + 2) * s), vy1 = Math.Min(N, (_by1 / s + 2) * s);
 
-        // COLOR.r = top face (sauce can go here), COLOR.g = crust amount (browning, puff)
-        for (int t = 0; t < _vol.Length; t++)
-        {
-            int a = _tri[t * 3], b = _tri[t * 3 + 1], c = _tri[t * 3 + 2];
-            EmitTri(SimToMesh(_p[a], HeightCm(a)), SimToMesh(_p[b], HeightCm(b)), SimToMesh(_p[c], HeightCm(c)),
-                Vector3.Up, new Color(1, _crust[a], 0), new Color(1, _crust[b], 0), new Color(1, _crust[c], 0));
-        }
-
-        // Side of the dough, drawn as a few rings going from the top edge down to the board.
-        // Two shapes, blended per vertex by how steep the top surface is at the edge:
-        //  * flattened dough (flat or raised crust at the edge): a rounded lip bulging outward
-        //  * a dough ball (top surface plunging at the edge): the underside of a sphere, tucked in
-        const int segments = 4;
-        int n = _loop.Length;
-        Vector2 centroid = Vector2.Zero;
-        foreach (int v in _loop) centroid += _p[v];
-        centroid /= n;
-        var ringPts = new Vector3[segments + 1, n];
-        var outward = new Vector3[n];
-        for (int i = 0; i < n; i++)
-        {
-            int v = _loop[i];
-            Vector2 tangent = _p[_loop[(i + 1) % n]] - _p[_loop[(i + n - 1) % n]];
-            Vector2 nrm = new Vector2(tangent.Y, -tangent.X).Normalized();
-            if (nrm.Dot(_p[v] - centroid) < 0f) nrm = -nrm;
-            outward[i] = new Vector3(nrm.X, 0f, nrm.Y);
-
-            float h = HeightCm(v);
-            int inner = _innerOf[i];
-            float slope = (HeightCm(inner) - h) / Mathf.Max((_p[inner] - _p[v]).Length(), 1e-3f);
-            float ball = Mathf.SmoothStep(0.4f, 1.5f, slope);
-            float rho = h / 0.866f; // sphere whose lower part reaches the board 60° below its equator
-
-            for (int k = 0; k <= segments; k++)
+        Span<Corner> quad = stackalloc Corner[4];
+        Span<Corner> poly = stackalloc Corner[8];
+        for (int y = vy0; y + s <= vy1; y += s)
+            for (int x = vx0; x + s <= vx1; x += s)
             {
-                float t = k / (float)segments;
-                float outLip = h * (0.4f * Mathf.Sin(Mathf.Pi * t) + 0.25f * t);
-                float yLip = h * 0.5f * (1f + Mathf.Cos(Mathf.Pi * t));
-                float beta = -t * Mathf.Pi / 3f;
-                float outBall = rho * (Mathf.Cos(beta) - 1f);
-                float yBall = h + rho * Mathf.Sin(beta);
-                float o = Mathf.Lerp(outLip, outBall, ball);
-                float y = Mathf.Max(0f, Mathf.Lerp(yLip, yBall, ball));
-                ringPts[k, i] = SimToMesh(_p[v] + nrm * o, y);
+                quad[0] = CornerAt(x, y);
+                quad[1] = CornerAt(x + s, y);
+                quad[2] = CornerAt(x + s, y + s);
+                quad[3] = CornerAt(x, y + s);
+                if (quad[0].F < EdgeIsoCm && quad[1].F < EdgeIsoCm && quad[2].F < EdgeIsoCm && quad[3].F < EdgeIsoCm) continue;
+
+                int n = 0;
+                for (int k = 0; k < 4; k++)
+                {
+                    Corner a = quad[k], b = quad[(k + 1) % 4];
+                    bool ina = a.F >= EdgeIsoCm, inb = b.F >= EdgeIsoCm;
+                    if (ina) poly[n++] = a;
+                    if (ina != inb)
+                    {
+                        float t = (EdgeIsoCm - a.F) / (b.F - a.F);
+                        poly[n++] = new Corner { P = a.P.Lerp(b.P, t), F = EdgeIsoCm, H = 0f, Crust = 1f };
+                    }
+                }
+                for (int k = 1; k + 1 < n; k++) EmitTri(poly[0], poly[k], poly[k + 1]);
             }
-        }
-        var rim = new Color(0, 1, 0);
-        for (int i = 0; i < n; i++)
-        {
-            int j = (i + 1) % n;
-            Vector3 o = (outward[i] + outward[j]).Normalized();
-            for (int k = 0; k < segments; k++)
-            {
-                Vector3 hint = o + Vector3.Up * (0.5f - (k + 0.5f) / segments); // upper faces look up, lower faces down
-                EmitTri(ringPts[k, i], ringPts[k, j], ringPts[k + 1, j], hint, rim, rim, rim);
-                EmitTri(ringPts[k, i], ringPts[k + 1, j], ringPts[k + 1, i], hint, rim, rim, rim);
-            }
-        }
 
         var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
@@ -604,62 +552,50 @@ public partial class DoughSim : Node3D
         arrays[(int)Mesh.ArrayType.Normal] = _normals.ToArray();
         arrays[(int)Mesh.ArrayType.Color] = _colors.ToArray();
         _mesh.ClearSurfaces();
-        _mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        if (_verts.Count > 0) _mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
     }
 
-    // Flat-shaded triangle (low-poly look). Godot treats clockwise triangles as
-    // front faces, so the winding is fixed up from the intended outward direction.
-    private void EmitTri(Vector3 a, Vector3 b, Vector3 c, Vector3 outward, Color ca, Color cb, Color cc)
+    // A mesh vertex sits on the corner shared by up to four cells; it takes their average.
+    private Corner CornerAt(int cx, int cy)
     {
+        float f = 0f, h = 0f, crust = 0f;
+        int count = 0;
+        for (int dy = -1; dy <= 0; dy++)
+            for (int dx = -1; dx <= 0; dx++)
+            {
+                int x = cx + dx, y = cy + dy;
+                if (!Grid.InBounds(x, y)) { count++; continue; }
+                int i = Grid.Index(x, y);
+                f += _h[i];
+                h += _h[i] * Puff(_crust[i]);
+                crust += _h[i] >= EdgeIsoCm ? _crust[i] : 1f;
+                count++;
+            }
+        Vector2 p = (new Vector2(cx, cy) / N - new Vector2(0.5f, 0.5f)) * (2f * Grid.Extent * 100f);
+        return new Corner { P = p, F = f / count, H = h / count, Crust = crust / count };
+    }
+
+    // Flat-shaded triangle facing up (low-poly look). Godot treats clockwise
+    // triangles as front faces, so the winding is fixed up from the up direction.
+    private void EmitTri(Corner ca, Corner cb, Corner cc)
+    {
+        Vector3 a = new(ca.P.X * 0.01f, ca.H * 0.01f, ca.P.Y * 0.01f);
+        Vector3 b = new(cb.P.X * 0.01f, cb.H * 0.01f, cb.P.Y * 0.01f);
+        Vector3 c = new(cc.P.X * 0.01f, cc.H * 0.01f, cc.P.Y * 0.01f);
         Vector3 cross = (b - a).Cross(c - a);
-        if (cross.Dot(outward) > 0f)
+        if (cross.LengthSquared() < 1e-16f) return;
+        if (cross.Dot(Vector3.Up) > 0f)
         {
             (b, c) = (c, b);
             (cb, cc) = (cc, cb);
             cross = -cross;
         }
-        Vector3 normal = cross.LengthSquared() > 1e-14f ? (-cross).Normalized() : outward.Normalized();
+        Vector3 normal = (-cross).Normalized();
         _verts.Add(a); _verts.Add(b); _verts.Add(c);
         _normals.Add(normal); _normals.Add(normal); _normals.Add(normal);
-        _colors.Add(ca); _colors.Add(cb); _colors.Add(cc);
-    }
-
-    private void RebuildCollisionAndHeights()
-    {
-        _shape.Data = _verts.ToArray();
-        RasterHeights();
-    }
-
-    // Rasterise the top surface into the shared grid so sauce, cheese and
-    // toppings can query "how high is the dough here" without raycasts.
-    private void RasterHeights()
-    {
-        Array.Clear(HeightField);
-        for (int t = 0; t < _vol.Length; t++)
-        {
-            int ia = _tri[t * 3], ib = _tri[t * 3 + 1], ic = _tri[t * 3 + 2];
-            Vector2 ga = Grid.LocalToGrid(_p[ia] * 0.01f);
-            Vector2 gb = Grid.LocalToGrid(_p[ib] * 0.01f);
-            Vector2 gc = Grid.LocalToGrid(_p[ic] * 0.01f);
-            float ha = HeightCm(ia) * 0.01f, hb = HeightCm(ib) * 0.01f, hc = HeightCm(ic) * 0.01f;
-            float den = (gb.Y - gc.Y) * (ga.X - gc.X) + (gc.X - gb.X) * (ga.Y - gc.Y);
-            if (Mathf.Abs(den) < 1e-9f) continue;
-
-            int x0 = Math.Max(0, Mathf.FloorToInt(Mathf.Min(ga.X, Mathf.Min(gb.X, gc.X))));
-            int x1 = Math.Min(Grid.Size - 1, Mathf.CeilToInt(Mathf.Max(ga.X, Mathf.Max(gb.X, gc.X))));
-            int y0 = Math.Max(0, Mathf.FloorToInt(Mathf.Min(ga.Y, Mathf.Min(gb.Y, gc.Y))));
-            int y1 = Math.Min(Grid.Size - 1, Mathf.CeilToInt(Mathf.Max(ga.Y, Mathf.Max(gb.Y, gc.Y))));
-            for (int y = y0; y <= y1; y++)
-                for (int x = x0; x <= x1; x++)
-                {
-                    float px = x + 0.5f, py = y + 0.5f;
-                    float w1 = ((gb.Y - gc.Y) * (px - gc.X) + (gc.X - gb.X) * (py - gc.Y)) / den;
-                    float w2 = ((gc.Y - ga.Y) * (px - gc.X) + (ga.X - gc.X) * (py - gc.Y)) / den;
-                    float w3 = 1f - w1 - w2;
-                    if (w1 < -1e-4f || w2 < -1e-4f || w3 < -1e-4f) continue;
-                    int i = Grid.Index(x, y);
-                    HeightField[i] = Mathf.Max(HeightField[i], w1 * ha + w2 * hb + w3 * hc);
-                }
-        }
+        // COLOR.r = top face (sauce can go here), COLOR.g = crust amount (browning)
+        _colors.Add(new Color(1f, ca.Crust, 0f));
+        _colors.Add(new Color(1f, cb.Crust, 0f));
+        _colors.Add(new Color(1f, cc.Crust, 0f));
     }
 }
